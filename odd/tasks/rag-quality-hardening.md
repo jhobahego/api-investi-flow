@@ -78,10 +78,10 @@ The video's `0.6` is a cosine **distance**. This codebase converts `similarity =
 - [x] **T4 — Heading-aware chunking.** `TextChunk`, `chunk_text_with_metadata()`, heading detection for MD/DOCX/PDF, page tracking via `\f`, heading path and offsets persisted, eager table blocks, `_index_text` embeds `embedding_text`.
   - Acceptance: two sections produce chunks with distinct `heading_path`; a split section repeats the heading path in `embedding_text`; a small table stays in one chunk; offsets are monotonic and inside `len(text)`; pages map correctly; existing `chunk_text` tests pass unchanged.
 
-- [ ] **T5 — Reindex controls.** `reindex_attachment()`, `reindex_project()` (includes phase/task attachments), `POST /api/v1/documentos/{id}/reindex`, `POST /api/v1/proyectos/{id}/rag/reindex`, `scripts/reindex_rag.py`. Owner-scoped (no admin role exists), `limit` cap, status reset to `pending` before scheduling, heavy work in a background task with its own session.
+- [x] **T5 — Reindex controls.** `reindex_attachment()`, `reindex_project()` (includes phase/task attachments), `POST /api/v1/documentos/{id}/reindex`, `POST /api/v1/proyectos/{id}/rag/reindex`, `scripts/reindex_rag.py`. Owner-scoped (no admin role exists), `limit` cap, status reset to `pending` before scheduling, heavy work in a background task with its own session.
   - Acceptance: owner gets `202` and the attachment becomes `pending`; a foreign user gets `403`; a missing id gets `404`; project reindex covers phase/task attachments and respects `limit`.
 
-- [ ] **T6 — Verification.** `make quality` green; focused RAG tests green; migration applies and downgrades on SQLite; no regression in `tests/test_rag_service.py`, `tests/test_ai_assistant.py` and endpoint tests.
+- [x] **T6 — Verification.** `make quality` green; focused RAG tests green; migration applies and downgrades on SQLite; no regression in `tests/test_rag_service.py`, `tests/test_ai_assistant.py` and endpoint tests.
 
 ## Migration plan
 One new revision, `down_revision = "7c1d9e4a2b6f"`:
@@ -119,5 +119,19 @@ Postgres-specific paths are covered by the SQL-expression test; the suite runs o
 ## Progress
 - [x] Branch `feat/rag-quality-hardening` created from `develop`
 - [x] T1–T3 committed as `ca61207` (threshold, embedding-model isolation, prompt hardening)
-- [x] T4 committed (heading-aware chunking)
-- [ ] T5–T6 pending
+- [x] T4 committed as `6bb3955` (heading-aware chunking)
+- [x] T5–T6 committed as `e263038` (reindex controls + verification)
+
+## Verification evidence
+- `pytest -q` → 620 passed, 0 skipped (full suite).
+- `black --check`, `isort --check-only`, `flake8` → clean on `app/ tests/ scripts/`.
+- `mypy app/` → environmental failure inside `site-packages/deprecated/sphinx.py` (config pins 3.11, the package uses 3.12 syntax). `mypy --python-version 3.12 app/` → 7 pre-existing errors, all in untouched `app/core/gemini_guard.py`, zero in changed files.
+- Migration `b7e4c2a91f03` verified upgrade + downgrade on a throwaway SQLite DB: the six columns and `ix_document_chunks_project_model` are created and removed.
+- OpenAPI exposes `POST /api/v1/documentos/{attachment_id}/reindex` and `POST /api/v1/proyectos/{project_id}/rag/reindex`.
+- Manual chunking sanity on a thesis-like sample: nested heading paths, exact offsets, a split section repeats its heading in every chunk, and a DOCX-style table stays in one chunk.
+
+## Implementation notes (post-review decisions)
+- A successful query embedding makes vector scoring authoritative: foreign-model-only vectors return `[]` instead of degrading to lexical. Chunks with **no** embedding at all (legacy/unindexed) still use lexical scoring, which is the only signal they offer.
+- The empty-result diagnostic is a single indexed `COUNT` and runs only when a retrieval returns nothing.
+- `format_rag_context` truncates the fragment body before wrapping, so the closing sentinel can never be cut off.
+- `chunk_text()` was kept as a thin wrapper over `chunk_text_with_metadata()` to preserve its public contract.
