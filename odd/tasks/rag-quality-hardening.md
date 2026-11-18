@@ -20,7 +20,7 @@ Documents in this product are theses, research papers and academic drafts. Secti
 
 ## Scope
 ### In scope
-1. `RAG_MIN_SIMILARITY` (default `0.4`), applied in the PostgreSQL and Python retrieval paths; `[]` when nothing passes; lexical fallback no longer returns unmatched chunks.
+1. `RAG_MIN_SIMILARITY` (default `0.55`, calibrated on this corpus), applied in the PostgreSQL and Python retrieval paths; `[]` when nothing passes; lexical fallback no longer returns unmatched chunks.
 2. `embedding_model` + `embedding_dimension` on `document_chunks`, retrieval scoped to the active model, explicit dimension guard, migration with backfill.
 3. Delimited, sanitized RAG context plus explicit "this is data, not instructions" rules and an explicit "no relevant fragments" behaviour in the prompt.
 4. Heading-aware chunking with `heading_path`, `char_start`, `char_end`, `page_number`, and tables kept together.
@@ -49,7 +49,7 @@ Documents in this product are theses, research papers and academic drafts. Secti
 
 ## Technical decisions
 ### Threshold semantics
-The video's `0.6` is a cosine **distance**. This codebase converts `similarity = 1 - distance`, so the equivalent similarity floor is `0.4`. `RAG_MIN_SIMILARITY=0.4` reproduces the video. Postgres predicate: `distance <= 1 - RAG_MIN_SIMILARITY`. Clamp the configured value to `[0.0, 1.0]`.
+The video's `0.6` is a cosine **distance**, and this codebase converts `similarity = 1 - distance`, so `0.4` is the video-equivalent floor. Measurement on the real corpus (`gemini-embedding-001`, 768 dims, one 7-chunk thesis document) showed that `0.4` is far too permissive for this model: unrelated queries reached `0.531` ("comprar un carro usado") while relevant ones started at `0.575` ("resumen"). The calibrated default is therefore **`0.55`**, which sits between those distributions. Postgres predicate: `distance <= 1 - RAG_MIN_SIMILARITY`. Clamp the configured value to `[0.0, 1.0]`.
 
 ### Embedding-model isolation
 - One fixed `vector(768)` column stays. `gemini-embedding-001` and `gemini-embedding-2` both accept `output_dimensionality=768` (MRL), so a Gemini model swap stays valid at the schema level — but the spaces are incompatible, so the data must still be re-embedded.
@@ -121,6 +121,7 @@ Postgres-specific paths are covered by the SQL-expression test; the suite runs o
 - [x] T1–T3 committed as `ca61207` (threshold, embedding-model isolation, prompt hardening)
 - [x] T4 committed as `6bb3955` (heading-aware chunking)
 - [x] T5–T6 committed as `e263038` (reindex controls + verification)
+- [x] Threshold recalibrated 0.4 → 0.55 from live corpus measurements
 
 ## Verification evidence
 - `pytest -q` → 620 passed, 0 skipped (full suite).
@@ -129,6 +130,9 @@ Postgres-specific paths are covered by the SQL-expression test; the suite runs o
 - Migration `b7e4c2a91f03` verified upgrade + downgrade on a throwaway SQLite DB: the six columns and `ix_document_chunks_project_model` are created and removed.
 - OpenAPI exposes `POST /api/v1/documentos/{attachment_id}/reindex` and `POST /api/v1/proyectos/{project_id}/rag/reindex`.
 - Manual chunking sanity on a thesis-like sample: nested heading paths, exact offsets, a split section repeats its heading in every chunk, and a DOCX-style table stays in one chunk.
+- Live calibration on the staging corpus (attachment 10, 7 chunks, all with `heading_path`): irrelevant top-1 scores 0.463–0.531, relevant top-1 scores 0.575–0.775. `RAG_MIN_SIMILARITY=0.55` returns 0 chunks for "¿Cómo se cocina una paella?" and keeps 5 for "¿Cuál es la problemática abordada?".
+- End-to-end chat: a two-turn conversation answered the problem statement with 5 sources, then answered the paella question with 0 sources and an explicit "no puedo proporcionarte información" instead of repeating the previous answer.
+- Worker log for the upload: `Indexado RAG (texto) finalizado para adjunto 10 (7 fragmentos)`; runtime settings confirmed `RAG_MIN_SIMILARITY=0.55` after recreating the API container.
 
 ## Implementation notes (post-review decisions)
 - A successful query embedding makes vector scoring authoritative: foreign-model-only vectors return `[]` instead of degrading to lexical. Chunks with **no** embedding at all (legacy/unindexed) still use lexical scoring, which is the only signal they offer.
