@@ -14,7 +14,7 @@ from app.models.attachment import Attachment, FileType
 from app.models.document_chunk import EMBEDDING_DIMENSION, DocumentChunk
 from app.models.project import Project
 from app.models.user import User
-from app.services.rag_service import RAGServiceError, rag_service
+from app.services.rag_service import RAGServiceError, TextChunk, rag_service
 from tests.test_db_config import engine
 
 
@@ -148,8 +148,9 @@ def test_index_attachment_persists_chunks(db_session, test_project, monkeypatch)
     )
     assert all(row.embedding_dimension == EMBEDDING_DIMENSION for row in rows)
     assert all(row.heading_path is None for row in rows)
-    assert all(row.char_start is None for row in rows)
-    assert all(row.char_end is None for row in rows)
+    assert all(row.char_start is not None for row in rows)
+    assert all(row.char_end is not None for row in rows)
+    assert all(row.char_end > row.char_start for row in rows)
     assert all(row.page_number is None for row in rows)
 
     raw_embedding = db_session.execute(
@@ -1054,9 +1055,165 @@ def test_extract_text_rejects_pdf_error_strings(db_session, test_project, monkey
 
     monkeypatch.setattr(
         "app.services.document_extraction_service.document_extraction_service."
-        "extract_pdf_to_text",
+        "extract_pdf_to_text_pages",
         lambda *_args, **_kwargs: "Error al extraer PDF: archivo corrupto",
     )
 
     with pytest.raises(RAGServiceError):
         rag_service.extract_text(attachment)
+
+
+# ------------------------------------------------- T4: heading-aware chunking
+def test_text_chunk_embedding_text_includes_heading():
+    chunk = TextChunk(
+        content="cuerpo",
+        heading_path="Sección",
+        char_start=0,
+        char_end=6,
+        page_number=None,
+    )
+
+    assert chunk.embedding_text == "Sección\n\ncuerpo"
+
+
+def test_text_chunk_embedding_text_without_heading():
+    chunk = TextChunk(
+        content="cuerpo",
+        heading_path=None,
+        char_start=0,
+        char_end=6,
+        page_number=None,
+    )
+
+    assert chunk.embedding_text == "cuerpo"
+
+
+def test_chunk_text_with_metadata_assigns_heading_paths():
+    text = (
+        "# Introducción\n\n"
+        "Primer párrafo de la introducción.\n\n"
+        "# Metodología\n\n"
+        "Segundo párrafo de la metodología."
+    )
+
+    chunks = rag_service.chunk_text_with_metadata(text)
+
+    assert len(chunks) == 2
+    assert chunks[0].heading_path == "Introducción"
+    assert "Primer párrafo" in chunks[0].content
+    assert chunks[1].heading_path == "Metodología"
+    assert "Segundo párrafo" in chunks[1].content
+    assert "#" not in chunks[0].content
+
+
+def test_chunk_text_with_metadata_keeps_long_keyword_paragraph_as_body():
+    text = (
+        "Resultados de la investigación muestran que la hipótesis se cumple en "
+        "todos los casos analizados durante el extenso estudio de campo."
+    )
+
+    chunks = rag_service.chunk_text_with_metadata(text)
+
+    assert len(chunks) == 1
+    assert chunks[0].heading_path is None
+    assert chunks[0].content == text
+
+
+def test_chunk_text_with_metadata_nested_heading_path():
+    text = (
+        "# 1. Introducción\n\n"
+        "Texto de introducción.\n\n"
+        "## 1.2 Planteamiento\n\n"
+        "Texto del planteamiento."
+    )
+
+    chunks = rag_service.chunk_text_with_metadata(text)
+
+    assert chunks[0].heading_path == "1. Introducción"
+    assert chunks[1].heading_path == "1. Introducción > 1.2 Planteamiento"
+
+
+def test_chunk_text_with_metadata_repeats_heading_on_split_section():
+    body = " ".join(f"palabra{index}" for index in range(400))
+    text = f"# Marco teórico\n\n{body}"
+
+    chunks = rag_service.chunk_text_with_metadata(text, chunk_size=300, overlap=40)
+
+    assert len(chunks) > 1
+    assert all(chunk.heading_path == "Marco teórico" for chunk in chunks)
+    assert all(chunk.embedding_text.startswith("Marco teórico\n\n") for chunk in chunks)
+
+
+def test_chunk_text_with_metadata_keeps_small_table_in_one_chunk():
+    text = "Encabezado A | Encabezado B\n" "Dato 1 | Dato 2\n" "Dato 3 | Dato 4"
+
+    chunks = rag_service.chunk_text_with_metadata(text, chunk_size=900, overlap=100)
+
+    assert len(chunks) == 1
+    assert "Encabezado A | Encabezado B" in chunks[0].content
+    assert "Dato 3 | Dato 4" in chunks[0].content
+
+
+def test_chunk_text_with_metadata_offsets_are_exact_and_monotonic():
+    text = (
+        "# Introducción\n\n"
+        "Primer párrafo con algo de texto.\n\n"
+        "Segundo párrafo que continúa.\n\n"
+        "# Resultados\n\n" + " ".join(f"dato{index}" for index in range(300))
+    )
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+    chunks = rag_service.chunk_text_with_metadata(text, chunk_size=400, overlap=60)
+
+    assert len(chunks) > 2
+    previous_start = -1
+    previous_end = -1
+    for chunk in chunks:
+        assert chunk.char_start >= previous_start
+        assert chunk.char_end >= previous_end
+        assert chunk.char_start < chunk.char_end
+        assert chunk.char_end <= len(normalized)
+        assert normalized[chunk.char_start : chunk.char_end].strip() == chunk.content
+        previous_start, previous_end = chunk.char_start, chunk.char_end
+
+
+def test_chunk_text_with_metadata_tracks_pdf_pages():
+    text = (
+        "# Página uno\n\n"
+        "Texto de la primera página.\n\n"
+        "\f\n\n"
+        "# Página dos\n\n"
+        "Texto de la segunda página."
+    )
+
+    chunks = rag_service.chunk_text_with_metadata(text)
+
+    assert len(chunks) == 2
+    assert chunks[0].page_number == 1
+    assert chunks[1].page_number == 2
+
+
+def test_chunk_text_with_metadata_page_none_without_form_feed():
+    chunks = rag_service.chunk_text_with_metadata("Un solo bloque de texto.")
+
+    assert len(chunks) == 1
+    assert chunks[0].page_number is None
+
+
+def test_extract_docx_preserves_heading_structure(tmp_path):
+    from docx import Document as DocxDocument
+
+    document = DocxDocument()
+    document.add_heading("Capítulo Uno", level=1)
+    document.add_paragraph("Cuerpo del capítulo.")
+    document.add_heading("Sección Uno", level=2)
+    document.add_paragraph("Detalle de la sección.")
+    path = tmp_path / "estructura.docx"
+    document.save(str(path))
+
+    text = rag_service._extract_docx(str(path))
+
+    assert "# Capítulo Uno" in text
+    assert "## Sección Uno" in text
+    assert "Cuerpo del capítulo." in text
+    assert text.index("# Capítulo Uno") < text.index("## Sección Uno")

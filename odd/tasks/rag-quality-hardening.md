@@ -66,16 +66,16 @@ The video's `0.6` is a cosine **distance**. This codebase converts `similarity =
 
 ## Checklist
 
-- [ ] **T1 — Threshold and no-noise retrieval.** `RAG_MIN_SIMILARITY` in `config.py` + `.env.example`; optional `min_similarity` argument; SQL predicate in `_retrieve_postgres`; Python filter in `_retrieve_python`; `_retrieve_lexical` returns `[]` when no token overlaps; one debug log with threshold and counts (no query text, no content).
+- [x] **T1 — Threshold and no-noise retrieval.** `RAG_MIN_SIMILARITY` in `config.py` + `.env.example`; optional `min_similarity` argument; SQL predicate in `_retrieve_postgres`; Python filter in `_retrieve_python`; `_retrieve_lexical` returns `[]` when no token overlaps; one debug log with threshold and counts (no query text, no content).
   - Acceptance: below-threshold query returns `[]`; above-threshold returns the chunk; lexical fallback with zero overlap returns `[]`.
 
-- [ ] **T2 — Embedding-model metadata and query cost.** Columns `embedding_model`, `embedding_dimension`; retrieval filtered by `active_embedding_model()`; dimension guard message names the model; batched attachment lookup replaces the N+1; diagnostic count query only when results are empty.
+- [x] **T2 — Embedding-model metadata and query cost.** Columns `embedding_model`, `embedding_dimension`; retrieval filtered by `active_embedding_model()`; dimension guard message names the model; batched attachment lookup replaces the N+1; diagnostic count query only when results are empty.
   - Acceptance: mixed-model chunks are never returned together; a query with only foreign-model vectors returns `[]` and logs a reindex warning; one retrieval executes at most 2 SELECTs for chunks+attachments.
 
-- [ ] **T3 — Prompt-injection boundary.** `format_rag_context()` wraps output in `<fragmentos_recuperados>...</fragmentos_recuperados>`, strips sentinel tags from chunk content, includes heading/page metadata; `CHAT_SYSTEM_PROMPT` and `SUGGESTIONS_SYSTEM_PROMPT` carry explicit data-not-instructions rules and the no-relevant-fragments instruction; `ai_service` uses an explicit sentinel string.
+- [x] **T3 — Prompt-injection boundary.** `format_rag_context()` wraps output in `<fragmentos_recuperados>...</fragmentos_recuperados>`, strips sentinel tags from chunk content, includes heading/page metadata; `CHAT_SYSTEM_PROMPT` and `SUGGESTIONS_SYSTEM_PROMPT` carry explicit data-not-instructions rules and the no-relevant-fragments instruction; `ai_service` uses an explicit sentinel string.
   - Acceptance: a chunk containing `ignore previous instructions` and a closing sentinel cannot escape the block; the rendered prompt contains the safety rules.
 
-- [ ] **T4 — Heading-aware chunking.** `TextChunk`, `chunk_text_with_metadata()`, heading detection for MD/DOCX/PDF, page tracking via `\f`, heading path and offsets persisted, eager table blocks, `_index_text` embeds `embedding_text`.
+- [x] **T4 — Heading-aware chunking.** `TextChunk`, `chunk_text_with_metadata()`, heading detection for MD/DOCX/PDF, page tracking via `\f`, heading path and offsets persisted, eager table blocks, `_index_text` embeds `embedding_text`.
   - Acceptance: two sections produce chunks with distinct `heading_path`; a split section repeats the heading path in `embedding_text`; a small table stays in one chunk; offsets are monotonic and inside `len(text)`; pages map correctly; existing `chunk_text` tests pass unchanged.
 
 - [ ] **T5 — Reindex controls.** `reindex_attachment()`, `reindex_project()` (includes phase/task attachments), `POST /api/v1/documentos/{id}/reindex`, `POST /api/v1/proyectos/{id}/rag/reindex`, `scripts/reindex_rag.py`. Owner-scoped (no admin role exists), `limit` cap, status reset to `pending` before scheduling, heavy work in a background task with its own session.
@@ -118,4 +118,6 @@ Postgres-specific paths are covered by the SQL-expression test; the suite runs o
 
 ## Progress
 - [x] Branch `feat/rag-quality-hardening` created from `develop`
-- [ ] T1–T6 pending
+- [x] T1–T3 committed as `ca61207` (threshold, embedding-model isolation, prompt hardening)
+- [x] T4 committed (heading-aware chunking)
+- [ ] T5–T6 pending

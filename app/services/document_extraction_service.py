@@ -485,6 +485,30 @@ class DocumentExtractionService:
             return f"Error al extraer PDF: {str(e)}"
 
     @staticmethod
+    def extract_pdf_to_text_pages(file_path: str, max_chars: int = 50000) -> str:
+        """Extrae el texto de un PDF uniendo páginas con ``\\f``.
+
+        Additive variant of :meth:`extract_pdf_to_text`: same error-string
+        contract and same ``max_chars`` truncation, but a form feed separates
+        pages so downstream chunking can fill ``page_number``.
+        """
+        if not pypdf2:
+            return "Error: Soporte para PDF no instalado."
+        try:
+            text = ""
+            with open(file_path, "rb") as file:
+                reader = pypdf2.PdfReader(file)
+                for page in reader.pages:
+                    page_text = page.extract_text()
+                    if page_text:
+                        text += page_text + "\f"
+                    if len(text) > max_chars:
+                        return text[:max_chars] + "..."
+            return text
+        except Exception as e:
+            return f"Error al extraer PDF: {str(e)}"
+
+    @staticmethod
     def get_document_preview(file_path: str, max_chars: int = 200) -> str:
         """
         Obtiene una vista previa del contenido del documento (texto plano)
