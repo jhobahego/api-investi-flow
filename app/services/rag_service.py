@@ -12,12 +12,12 @@ import math
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from fastapi import HTTPException
 from google import genai
 from google.genai import types
-from sqlalchemy import Float, func, literal, select
+from sqlalchemy import Float, func, literal, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -818,6 +818,153 @@ class RAGService:
             db.delete(chunk)
         db.flush()
         return len(chunks)
+
+    # ---------------------------------------------------------------- reindex
+    def project_attachment_ids(
+        self, db: Session, project_id: int, limit: int = 50
+    ) -> list[int]:
+        """IDs of every attachment of a project, across all three parents.
+
+        Attachments hang off a project XOR phase XOR task, so the three sets
+        are combined with ``IN (subquery)`` in one statement: no N+1 and no
+        per-attachment round-trip. IDs come back in ascending order.
+        """
+        if limit <= 0:
+            return []
+
+        phase_ids = select(Phase.id).where(Phase.project_id == project_id)
+        task_ids = select(Task.id).where(Task.phase_id.in_(phase_ids))
+        stmt = (
+            select(Attachment.id)
+            .where(
+                or_(
+                    Attachment.project_id == project_id,
+                    Attachment.phase_id.in_(phase_ids),
+                    Attachment.task_id.in_(task_ids),
+                )
+            )
+            .order_by(Attachment.id.asc())
+            .limit(limit)
+        )
+
+        ids: list[int] = []
+        seen: set[int] = set()
+        for attachment_id in db.execute(stmt).scalars().all():
+            if attachment_id in seen:
+                continue
+            seen.add(attachment_id)
+            ids.append(int(attachment_id))
+        return ids[:limit]
+
+    def reset_indexing_status(self, db: Session, attachment_ids: Sequence[int]) -> int:
+        """Set the given attachments back to ``pending`` in one UPDATE."""
+        ids = [int(attachment_id) for attachment_id in attachment_ids]
+        if not ids:
+            return 0
+
+        result = db.execute(
+            update(Attachment)
+            .where(Attachment.id.in_(ids))
+            .values(indexing_status=IndexingStatus.PENDING.value)
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+        return int(result.rowcount or 0)
+
+    def authorize_attachment_reindex(
+        self, db: Session, attachment_id: int, user_id: int
+    ) -> Attachment:
+        """Owner-check one attachment and leave it ``pending`` for reindexing.
+
+        There is no admin role, so every check is owner-scoped: a missing
+        attachment or unresolved project is 404, a foreign or archived project
+        is 403.
+        """
+        attachment = db.get(Attachment, attachment_id)
+        if attachment is None:
+            raise HTTPException(status_code=404, detail="Documento no encontrado")
+
+        project_id = self.resolve_project_id(db, attachment)
+        if project_id is None:
+            raise HTTPException(
+                status_code=404, detail="Proyecto del documento no encontrado"
+            )
+
+        project = db.get(Project, project_id)
+        if (
+            project is None
+            or project.deleted_at is not None
+            or project.owner_id != user_id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="No tiene permisos para reindexar este documento",
+            )
+
+        attachment.indexing_status = IndexingStatus.PENDING.value
+        db.commit()
+        return attachment
+
+    def authorize_project_reindex(
+        self, db: Session, project_id: int, user_id: int, limit: int = 50
+    ) -> list[int]:
+        """Owner-check a project, then mark its attachments ``pending``.
+
+        Returns the IDs that were scheduled (possibly empty). A missing or
+        archived project is 404; a foreign owner is 403.
+        """
+        project = db.get(Project, project_id)
+        if project is None or project.deleted_at is not None:
+            raise HTTPException(status_code=404, detail="Proyecto no encontrado")
+        if project.owner_id != user_id:
+            raise HTTPException(
+                status_code=403,
+                detail="No tiene permisos para reindexar este proyecto",
+            )
+
+        ids = self.project_attachment_ids(db, project_id, limit)
+        self.reset_indexing_status(db, ids)
+        return ids
+
+    def run_reindex(self, attachment_ids: Sequence[int]) -> dict[str, int]:
+        """Enqueue reindexing for a batch, outside the request session.
+
+        Opens its own session because a synchronous background task runs in a
+        threadpool and must never share the request session. Per-item failures
+        are counted and logged, never raised.
+        """
+        summary = {"queued": 0, "failed": 0, "disabled": 0}
+        ids = list(
+            dict.fromkeys(int(attachment_id) for attachment_id in attachment_ids)
+        )
+        if not ids:
+            return summary
+        if not self.indexing_enabled():
+            summary["disabled"] = len(ids)
+            return summary
+
+        db = SessionLocal()
+        try:
+            for attachment_id in ids:
+                try:
+                    attachment = db.get(Attachment, attachment_id)
+                    if attachment is None:
+                        summary["failed"] += 1
+                        continue
+                    if self.enqueue_attachment_text_indexing(attachment):
+                        summary["queued"] += 1
+                    else:
+                        summary["failed"] += 1
+                except Exception:
+                    db.rollback()
+                    logger.exception(
+                        "No se pudo reencolar el adjunto %s para RAG",
+                        attachment_id,
+                    )
+                    summary["failed"] += 1
+        finally:
+            db.close()
+        return summary
 
     # -------------------------------------------------------------- retrieval
     def retrieve_context(

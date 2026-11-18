@@ -1,7 +1,10 @@
+from unittest.mock import patch
+
 import pytest
 
 from app.database import Base
-from tests.test_db_config import client, engine
+from app.models.attachment import Attachment
+from tests.test_db_config import TestingSessionLocal, client, engine
 
 
 @pytest.fixture(autouse=True)
@@ -935,3 +938,169 @@ class TestProjectEndpoints:
 
         archived = client.get("/api/v1/proyectos/archived", headers=headers1).json()
         assert any(p["id"] == project_id for p in archived)
+
+    # Tests para reindexado RAG del proyecto
+    ENQUEUE_TARGET = (
+        "app.services.rag_service.rag_service.enqueue_attachment_text_indexing"
+    )
+    RUN_REINDEX_TARGET = "app.services.rag_service.rag_service.run_reindex"
+
+    def create_reindex_project(self, headers, name="Reindex Project"):
+        response = client.post(
+            "/api/v1/proyectos/", json={"name": name}, headers=headers
+        )
+        assert response.status_code == 201
+        return response.json()
+
+    def upload_reindex_pdf(self, headers, url, filename):
+        """Sube un documento sin disparar el indexado real."""
+        with patch(self.ENQUEUE_TARGET, return_value=False):
+            response = client.post(
+                url,
+                headers=headers,
+                files={"file": (filename, b"fake pdf content", "application/pdf")},
+            )
+        assert response.status_code == 201
+        return response.json()
+
+    def create_reindex_phase(self, headers, project_id):
+        response = client.post(
+            "/api/v1/fases/",
+            json={
+                "name": "Reindex Phase",
+                "description": "Phase for the reindex test",
+                "project_id": project_id,
+                "position": 1,
+            },
+            headers=headers,
+        )
+        assert response.status_code == 201
+        return response.json()
+
+    def create_reindex_task(self, headers, phase_id):
+        response = client.post(
+            "/api/v1/tareas/",
+            json={
+                "title": "Reindex Task Title",
+                "description": "Task for the reindex test",
+                "phase_id": phase_id,
+                "position": 1,
+            },
+            headers=headers,
+        )
+        assert response.status_code == 201
+        return response.json()
+
+    def test_reindex_project_returns_202_and_schedules(self):
+        """El dueño obtiene 202 y se agenda el reindexado del adjunto"""
+        headers, _ = self.create_test_user_and_login()
+        project = self.create_reindex_project(headers)
+        attachment = self.upload_reindex_pdf(
+            headers, f"/api/v1/proyectos/{project['id']}/documentos", "project.pdf"
+        )
+
+        with patch(self.RUN_REINDEX_TARGET) as run_reindex:
+            response = client.post(
+                f"/api/v1/proyectos/{project['id']}/rag/reindex", headers=headers
+            )
+
+        assert response.status_code == 202
+        assert response.json() == {"project_id": project["id"], "scheduled": 1}
+        run_reindex.assert_called_once_with([attachment["id"]])
+
+        with TestingSessionLocal() as db:
+            stored = db.get(Attachment, attachment["id"])
+            assert stored is not None
+            assert stored.indexing_status == "pending"
+
+    def test_reindex_project_respects_limit(self):
+        """El parámetro limit acota los adjuntos agendados"""
+        headers, _ = self.create_test_user_and_login()
+        project = self.create_reindex_project(headers)
+        phase = self.create_reindex_phase(headers, project["id"])
+        task = self.create_reindex_task(headers, phase["id"])
+
+        created = [
+            self.upload_reindex_pdf(
+                headers, f"/api/v1/proyectos/{project['id']}/documentos", "p.pdf"
+            ),
+            self.upload_reindex_pdf(
+                headers, f"/api/v1/fases/{phase['id']}/documentos", "f.pdf"
+            ),
+            self.upload_reindex_pdf(
+                headers, f"/api/v1/tareas/{task['id']}/documentos", "t.pdf"
+            ),
+        ]
+
+        with patch(self.RUN_REINDEX_TARGET) as run_reindex:
+            response = client.post(
+                f"/api/v1/proyectos/{project['id']}/rag/reindex?limit=2",
+                headers=headers,
+            )
+
+        assert response.status_code == 202
+        assert response.json() == {"project_id": project["id"], "scheduled": 2}
+        run_reindex.assert_called_once()
+        scheduled_ids = run_reindex.call_args.args[0]
+        assert len(scheduled_ids) == 2
+        assert scheduled_ids == sorted(row["id"] for row in created)[:2]
+
+    def test_reindex_project_without_attachments_schedules_nothing(self):
+        """Sin adjuntos responde 202 con scheduled 0 y no agenda trabajo"""
+        headers, _ = self.create_test_user_and_login()
+        project = self.create_reindex_project(headers)
+
+        with patch(self.RUN_REINDEX_TARGET) as run_reindex:
+            response = client.post(
+                f"/api/v1/proyectos/{project['id']}/rag/reindex", headers=headers
+            )
+
+        assert response.status_code == 202
+        assert response.json() == {"project_id": project["id"], "scheduled": 0}
+        run_reindex.assert_not_called()
+
+    def test_reindex_project_missing_returns_404(self):
+        """Un proyecto inexistente devuelve 404"""
+        headers, _ = self.create_test_user_and_login()
+
+        with patch(self.RUN_REINDEX_TARGET) as run_reindex:
+            response = client.post(
+                "/api/v1/proyectos/999999/rag/reindex", headers=headers
+            )
+
+        assert response.status_code == 404
+        run_reindex.assert_not_called()
+
+    def create_other_user_and_login(self, email, phone):
+        """Crea un segundo usuario distinto del dueño y devuelve sus headers."""
+        user_data = {
+            "email": email,
+            "full_name": "Other User",
+            "password": "Test123456",
+            "phone_number": phone,
+        }
+        register_response = client.post("/api/v1/auth/register", json=user_data)
+        assert register_response.status_code == 201
+        login_response = client.post(
+            "/api/v1/auth/login",
+            data={"username": email, "password": "Test123456"},
+        )
+        assert login_response.status_code == 200
+        token = login_response.json()["access_token"]
+        return {"Authorization": f"Bearer {token}"}
+
+    def test_reindex_project_foreign_owner_returns_403(self):
+        """Un usuario ajeno no puede reindexar el proyecto"""
+        headers1, _ = self.create_test_user_and_login()
+        project = self.create_reindex_project(headers1)
+        headers2 = self.create_other_user_and_login(
+            "rag_other@example.com", "+573001239991"
+        )
+
+        with patch(self.RUN_REINDEX_TARGET) as run_reindex:
+            response = client.post(
+                f"/api/v1/proyectos/{project['id']}/rag/reindex", headers=headers2
+            )
+
+        assert response.status_code == 403
+        run_reindex.assert_not_called()
