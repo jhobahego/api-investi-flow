@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     CELERY_RESULT_BACKEND: Optional[str] = None
     CELERY_QUEUE_NAME: str = "rag"
     RAG_INDEXING_ENABLED: bool = True
+    # The video's 0.6 is a cosine distance; this code computes
+    # similarity = 1 - distance, so 0.4 is the equivalent similarity floor.
+    RAG_MIN_SIMILARITY: float = 0.4
 
     # Gemini cost guard (Phase 1, free Upstash Redis)
     RATE_LIMIT_REDIS_URL: Optional[str] = None

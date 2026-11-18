@@ -3,13 +3,28 @@
 The embedding column uses a custom TypeDecorator so the same ORM model works
 on PostgreSQL (native ``vector`` type via pgvector) and on SQLite (JSON text),
 which is what the test suite runs on.
+
+Embedding dimensions are fixed at ``EMBEDDING_DIMENSION`` for every row: the
+column is a single typed ``vector(n)``. If two embedding dimensions ever need
+to coexist, the future path is a child table (for example
+``document_chunk_embeddings(chunk_id, model, embedding)``) with an untyped
+``vector`` column plus one partial expression HNSW index per model. That is
+documented here on purpose and is not implemented.
 """
 
 import json
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, Text, UniqueConstraint
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.engine import Dialect
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
@@ -73,6 +88,19 @@ class DocumentChunk(Base):
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     embedding: Mapped[Optional[Any]] = mapped_column(EmbeddingType(), nullable=True)
+    embedding_model: Mapped[str] = mapped_column(
+        String(100), nullable=False, default="", server_default=""
+    )
+    embedding_dimension: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=EMBEDDING_DIMENSION,
+        server_default=str(EMBEDDING_DIMENSION),
+    )
+    heading_path: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    char_start: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    char_end: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    page_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     token_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -92,5 +120,10 @@ class DocumentChunk(Base):
             postgresql_using="hnsw",
             postgresql_with={"m": 16, "ef_construction": 64},
             postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
+        Index(
+            "ix_document_chunks_project_model",
+            "project_id",
+            "embedding_model",
         ),
     )

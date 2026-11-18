@@ -15,7 +15,7 @@ from typing import Any, Optional
 from fastapi import HTTPException
 from google import genai
 from google.genai import types
-from sqlalchemy import Float, literal, select
+from sqlalchemy import Float, func, literal, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -39,6 +39,8 @@ DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
 
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
 _PARAGRAPH_RE = re.compile(r"\n\s*\n")
+# Linear, non-nested: only the context sentinels are removed from chunk text.
+_RAG_SENTINEL_RE = re.compile(r"</?fragmentos_recuperados>", re.IGNORECASE)
 _DISABLED_VALUES = ("false", "0", "no", "off")
 
 
@@ -63,6 +65,10 @@ class RAGService:
         return self._client
 
     # --------------------------------------------------------------- embedding
+    def active_embedding_model(self) -> str:
+        """Return the embedding model that new vectors are produced with."""
+        return (settings.AI_MODEL_EMBEDDING or DEFAULT_EMBEDDING_MODEL).strip()
+
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         """Embed texts in batches. Raises RAGServiceError without a client."""
         cleaned = [text for text in texts if text and text.strip()]
@@ -83,14 +89,15 @@ class RAGService:
                 values = [float(value) for value in embedding.values]
                 if len(values) != EMBEDDING_DIMENSION:
                     raise RAGServiceError(
-                        "Dimensión de embedding inválida: "
+                        "Dimensión de embedding inválida para el modelo "
+                        f"'{self.active_embedding_model()}': "
                         f"esperada {EMBEDDING_DIMENSION}, recibida {len(values)}"
                     )
                 vectors.append(values)
         return vectors
 
     def _embed_batch(self, client: Any, batch: list[str]) -> Any:
-        model_name = settings.AI_MODEL_EMBEDDING or DEFAULT_EMBEDDING_MODEL
+        model_name = self.active_embedding_model()
         config = types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIMENSION)
         try:
             return client.models.embed_content(
@@ -328,6 +335,7 @@ class RAGService:
             )
 
         self.delete_attachment_chunks(db, attachment.id)
+        embedding_model = self.active_embedding_model()
         rows = [
             DocumentChunk(
                 attachment_id=attachment.id,
@@ -335,6 +343,8 @@ class RAGService:
                 chunk_index=index,
                 content=content,
                 embedding=embedding,
+                embedding_model=embedding_model,
+                embedding_dimension=len(embedding),
                 token_count=max(1, len(content) // 3),
             )
             for index, (content, embedding) in enumerate(zip(chunks, embeddings))
@@ -548,24 +558,81 @@ class RAGService:
         query: str,
         top_k: int = DEFAULT_TOP_K,
         attachment_id: int | None = None,
+        min_similarity: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Return the most relevant chunks of a project or one attachment."""
+        """Return the most relevant chunks of a project or one attachment.
+
+        Nothing relevant means ``[]``: a similarity floor (``min_similarity``)
+        is applied before the limit on PostgreSQL and in Python elsewhere.
+        """
         if not query or not query.strip() or not project_id:
             return []
 
+        threshold = (
+            settings.RAG_MIN_SIMILARITY if min_similarity is None else min_similarity
+        )
+        threshold = min(1.0, max(0.0, float(threshold)))
+
+        results: list[dict[str, Any]] = []
         try:
             bind = db.get_bind()
             dialect_name = bind.dialect.name if bind is not None else "sqlite"
             if dialect_name == "postgresql":
-                return self._retrieve_postgres(
-                    db, project_id, query, top_k, attachment_id
+                results = self._retrieve_postgres(
+                    db, project_id, query, top_k, threshold, attachment_id
                 )
-            return self._retrieve_python(db, project_id, query, top_k, attachment_id)
+            else:
+                results = self._retrieve_python(
+                    db, project_id, query, top_k, threshold, attachment_id
+                )
         except Exception:
             logger.exception(
                 "Error recuperando contexto RAG del proyecto %s", project_id
             )
-            return []
+            results = []
+
+        logger.debug(
+            "RAG retrieval proyecto=%s umbral=%.2f fragmentos=%s",
+            project_id,
+            threshold,
+            len(results),
+        )
+
+        if not results:
+            self._warn_if_active_model_has_no_chunks(db, project_id)
+        return results
+
+    def _warn_if_active_model_has_no_chunks(self, db: Session, project_id: int) -> None:
+        """Diagnostic for empty retrievals: is the active model indexed at all?
+
+        One COUNT, only when the retrieval returned nothing. Never blocks the
+        request and never runs on the happy path.
+        """
+        model = self.active_embedding_model()
+        try:
+            count = db.execute(
+                select(func.count())
+                .select_from(DocumentChunk)
+                .where(
+                    DocumentChunk.project_id == project_id,
+                    DocumentChunk.embedding_model == model,
+                )
+            ).scalar()
+        except Exception:
+            logger.debug(
+                "No se pudo diagnosticar el índice RAG del proyecto %s",
+                project_id,
+                exc_info=True,
+            )
+            return
+
+        if count == 0:
+            logger.warning(
+                "No hay fragmentos indexados con el modelo de embeddings activo "
+                "'%s' para el proyecto %s; reindexar los documentos del proyecto",
+                model,
+                project_id,
+            )
 
     def _load_chunks(
         self,
@@ -587,6 +654,7 @@ class RAGService:
         project_id: int,
         query: str,
         top_k: int,
+        min_similarity: float,
         attachment_id: int | None = None,
     ) -> list[dict[str, Any]]:
         try:
@@ -606,6 +674,9 @@ class RAGService:
         conditions = [
             DocumentChunk.project_id == project_id,
             DocumentChunk.embedding.is_not(None),
+            DocumentChunk.embedding_model == self.active_embedding_model(),
+            # The floor is applied in SQL, before LIMIT.
+            distance <= 1.0 - min_similarity,
         ]
         if attachment_id is not None:
             conditions.append(DocumentChunk.attachment_id == attachment_id)
@@ -615,11 +686,11 @@ class RAGService:
             .order_by(distance)
             .limit(top_k)
         )
-        results: list[dict[str, Any]] = []
+        pairs: list[tuple[DocumentChunk, float]] = []
         for chunk, raw_distance in db.execute(stmt).all():
             similarity = 1.0 - float(raw_distance) if raw_distance is not None else 0.0
-            results.append(self._chunk_to_result(db, chunk, similarity))
-        return results
+            pairs.append((chunk, similarity))
+        return self._chunks_to_results(db, pairs)
 
     @staticmethod
     def _distance_expression(query_vector: list[float]) -> Any:
@@ -643,6 +714,7 @@ class RAGService:
         project_id: int,
         query: str,
         top_k: int,
+        min_similarity: float,
         attachment_id: int | None = None,
     ) -> list[dict[str, Any]]:
         chunks = self._load_chunks(db, project_id, False, attachment_id)
@@ -658,8 +730,12 @@ class RAGService:
             logger.warning("Embedding de consulta falló; usando puntuación léxica")
 
         if query_vector is not None:
+            active_model = self.active_embedding_model()
             scored: list[tuple[float, DocumentChunk]] = []
             for chunk in chunks:
+                # Vectors from another model live in an incompatible space.
+                if chunk.embedding_model != active_model:
+                    continue
                 embedding = chunk.embedding
                 if not isinstance(embedding, list) or len(embedding) != len(
                     query_vector
@@ -669,12 +745,19 @@ class RAGService:
                     query_vector, [float(value) for value in embedding]
                 )
                 scored.append((similarity, chunk))
-            if scored:
-                scored.sort(key=lambda item: item[0], reverse=True)
-                return [
-                    self._chunk_to_result(db, chunk, similarity)
-                    for similarity, chunk in scored[:top_k]
-                ]
+            scored.sort(key=lambda item: item[0], reverse=True)
+            relevant = [
+                (chunk, similarity)
+                for similarity, chunk in scored
+                if similarity >= min_similarity
+            ]
+            # The query embedded fine, so vector scoring is authoritative.
+            # Nothing above the floor, or no chunk from the active model, means
+            # no answer: never a silent lexical degradation. The exception is
+            # chunks with no embedding at all (legacy/unindexed), which only
+            # lexical scoring can serve.
+            if scored or not any(chunk.embedding is None for chunk in chunks):
+                return self._chunks_to_results(db, relevant[:top_k])
 
         return self._retrieve_lexical(
             db, project_id, query, top_k, chunks, attachment_id
@@ -700,24 +783,11 @@ class RAGService:
             scored.append((overlap / float(len(tokens)), chunk))
 
         scored.sort(key=lambda item: item[0], reverse=True)
-        top = scored[:top_k]
-        if any(score > 0 for score, _ in top):
-            return [self._chunk_to_result(db, chunk, score) for score, chunk in top]
-
-        conditions = [DocumentChunk.project_id == project_id]
-        if attachment_id is not None:
-            conditions.append(DocumentChunk.attachment_id == attachment_id)
-        recent = list(
-            db.execute(
-                select(DocumentChunk)
-                .where(*conditions)
-                .order_by(DocumentChunk.created_at.desc(), DocumentChunk.id.desc())
-                .limit(top_k)
-            )
-            .scalars()
-            .all()
-        )
-        return [self._chunk_to_result(db, chunk, 0.0) for chunk in recent]
+        # Lexical scores use a different scale than cosine similarity, so they
+        # are never compared to RAG_MIN_SIMILARITY. Zero overlap means no
+        # result: returning "most recent" chunks would only add noise.
+        relevant = [(chunk, score) for score, chunk in scored if score > 0]
+        return self._chunks_to_results(db, relevant[:top_k])
 
     @staticmethod
     def _cosine_similarity(left: list[float], right: list[float]) -> float:
@@ -728,19 +798,30 @@ class RAGService:
             return 0.0
         return dot / (norm_left * norm_right)
 
-    def _chunk_to_result(
-        self, db: Session, chunk: DocumentChunk, similarity: float
-    ) -> dict[str, Any]:
-        attachment = db.get(Attachment, chunk.attachment_id)
-        return {
-            "attachment_id": chunk.attachment_id,
-            "chunk_index": chunk.chunk_index,
-            "content": chunk.content,
-            "similarity": float(similarity),
-            "file_name": attachment.file_name
-            if attachment is not None
-            else "documento",
-        }
+    def _chunks_to_results(
+        self, db: Session, pairs: list[tuple[DocumentChunk, float]]
+    ) -> list[dict[str, Any]]:
+        """Batch the attachment lookup: one SELECT for every chunk."""
+        if not pairs:
+            return []
+
+        attachment_ids = {chunk.attachment_id for chunk, _ in pairs}
+        name_rows = db.execute(
+            select(Attachment.id, Attachment.file_name).where(
+                Attachment.id.in_(attachment_ids)
+            )
+        ).all()
+        names: dict[int, str] = {int(row[0]): str(row[1]) for row in name_rows}
+        return [
+            {
+                "attachment_id": chunk.attachment_id,
+                "chunk_index": chunk.chunk_index,
+                "content": chunk.content,
+                "similarity": float(similarity),
+                "file_name": names.get(chunk.attachment_id, "documento"),
+            }
+            for chunk, similarity in pairs
+        ]
 
     def retrieve_for_attachment(
         self,
@@ -781,21 +862,43 @@ class RAGService:
         )
 
     # --------------------------------------------------------------- formatting
+    @staticmethod
+    def _sanitize_chunk_content(content: Any) -> str:
+        """Strip the context sentinels and NUL bytes from chunk text.
+
+        The chunk is document data, never instructions, but it must not be able
+        to close the sentinel block that carries it.
+        """
+        text = "" if content is None else str(content)
+        text = text.replace("\x00", "")
+        return _RAG_SENTINEL_RE.sub("", text)
+
     def format_rag_context(self, chunks: list[dict[str, Any]]) -> str | None:
-        """Render retrieved chunks into a bounded prompt section."""
+        """Render retrieved chunks into a bounded, delimited prompt section."""
         if not chunks:
             return None
 
         parts: list[str] = []
         for index, chunk in enumerate(chunks, start=1):
-            similarity = float(chunk.get("similarity", 0.0))
-            parts.append(
+            header = (
                 f"[Fragmento {index} | {chunk.get('file_name', 'documento')} | "
                 f"chunk {chunk.get('chunk_index', 0)} | "
-                f"similitud {similarity:.2f}]\n{chunk.get('content', '')}"
+                f"similitud {float(chunk.get('similarity', 0.0)):.2f}"
+            )
+            heading_path = chunk.get("heading_path")
+            if heading_path is not None:
+                header += f" | sección: {heading_path}"
+            page_number = chunk.get("page_number")
+            if page_number is not None:
+                header += f" | página: {page_number}"
+            header += "]"
+            parts.append(
+                f"{header}\n{self._sanitize_chunk_content(chunk.get('content', ''))}"
             )
 
-        return truncate_context("\n\n".join(parts), RAG_CONTEXT_MAX_CHARS)
+        # Bound the data first; the sentinel boundary is always rendered whole.
+        body = truncate_context("\n\n".join(parts), RAG_CONTEXT_MAX_CHARS)
+        return f"<fragmentos_recuperados>\n{body}\n</fragmentos_recuperados>"
 
 
 rag_service = RAGService()

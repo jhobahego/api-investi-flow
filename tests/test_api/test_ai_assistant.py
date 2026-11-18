@@ -1,6 +1,6 @@
 """Tests para los endpoints del asistente de IA"""
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import HTTPException, status
@@ -691,6 +691,29 @@ def test_openapi_exposes_sources_and_indexing_status():
     schemas = app.openapi()["components"]["schemas"]
     assert "sources" in schemas["ChatWithHistoryResponse"]["properties"]
     assert "indexing_status" in schemas["AttachmentResponse"]["properties"]
+
+
+@pytest.mark.asyncio
+async def test_chat_uses_explicit_no_fragments_message(monkeypatch):
+    """Sin contexto RAG el prompt usa el mensaje explícito, no el genérico viejo."""
+    from app.core.ai_prompts import NO_RAG_FRAGMENTS_MESSAGE
+    from app.services.ai_service import ai_service
+
+    captured: dict[str, str] = {}
+
+    async def _fake_call(model_name, contents, config):
+        captured["system_instruction"] = config.system_instruction
+        response = MagicMock()
+        response.text = "respuesta"
+        return response
+
+    monkeypatch.setattr(ai_service, "_call_model", _fake_call)
+
+    text, _ = await ai_service.chat(message="hola", history=[], rag_context=None)
+
+    assert text == "respuesta"
+    assert NO_RAG_FRAGMENTS_MESSAGE in captured["system_instruction"]
+    assert "No hay fragmentos recuperados." not in captured["system_instruction"]
 
 
 class TestCostGuard:
