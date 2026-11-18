@@ -56,6 +56,11 @@ class Settings(BaseSettings):
     CELERY_RESULT_BACKEND: Optional[str] = None
     CELERY_QUEUE_NAME: str = "rag"
     RAG_INDEXING_ENABLED: bool = True
+    # Cosine-similarity floor for RAG retrieval. The video's 0.6 is a distance
+    # (similarity = 1 - distance), but 0.4 is too permissive for
+    # gemini-embedding-001: calibrated on this corpus, unrelated queries top
+    # out near 0.53 and relevant ones start near 0.58.
+    RAG_MIN_SIMILARITY: float = 0.55
 
     # Gemini cost guard (Phase 1, free Upstash Redis)
     RATE_LIMIT_REDIS_URL: Optional[str] = None

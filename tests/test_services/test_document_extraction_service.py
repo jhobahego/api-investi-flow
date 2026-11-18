@@ -370,3 +370,75 @@ class TestDocumentExtractionService:
             result = DocumentExtractionService.get_document_preview(str(test_file))
 
             assert "Error al obtener vista previa" in result
+
+    def test_extract_pdf_to_text_pages_joins_with_form_feed(
+        self, tmp_path, monkeypatch
+    ):
+        """Las páginas se unen con un separador de página para conservarlas."""
+        import app.services.document_extraction_service as extraction_module
+
+        page_one = MagicMock()
+        page_one.extract_text.return_value = "Página uno"
+        page_two = MagicMock()
+        page_two.extract_text.return_value = "Página dos"
+        reader = MagicMock()
+        reader.pages = [page_one, page_two]
+        fake_pypdf2 = MagicMock()
+        fake_pypdf2.PdfReader.return_value = reader
+        monkeypatch.setattr(extraction_module, "pypdf2", fake_pypdf2)
+
+        file_path = tmp_path / "documento.pdf"
+        file_path.write_bytes(b"%PDF-1.4")
+
+        result = DocumentExtractionService.extract_pdf_to_text_pages(str(file_path))
+
+        assert result.split("\f")[:2] == ["Página uno", "Página dos"]
+
+    def test_extract_pdf_to_text_pages_without_support(self, monkeypatch):
+        """Sin PyPDF2 devuelve el mismo contrato de error que el extractor base."""
+        import app.services.document_extraction_service as extraction_module
+
+        monkeypatch.setattr(extraction_module, "pypdf2", None)
+
+        result = DocumentExtractionService.extract_pdf_to_text_pages("x.pdf")
+
+        assert result == "Error: Soporte para PDF no instalado."
+
+    def test_extract_pdf_to_text_pages_truncates(self, tmp_path, monkeypatch):
+        """El límite de max_chars se respeta igual que en extract_pdf_to_text."""
+        import app.services.document_extraction_service as extraction_module
+
+        page = MagicMock()
+        page.extract_text.return_value = "Página uno"
+        reader = MagicMock()
+        reader.pages = [page]
+        fake_pypdf2 = MagicMock()
+        fake_pypdf2.PdfReader.return_value = reader
+        monkeypatch.setattr(extraction_module, "pypdf2", fake_pypdf2)
+
+        file_path = tmp_path / "documento.pdf"
+        file_path.write_bytes(b"%PDF-1.4")
+
+        result = DocumentExtractionService.extract_pdf_to_text_pages(
+            str(file_path), max_chars=5
+        )
+
+        assert result.endswith("...")
+        assert len(result) <= 8
+
+    def test_extract_pdf_to_text_pages_returns_error_string(
+        self, tmp_path, monkeypatch
+    ):
+        """Los fallos de lectura se devuelven como string, sin lanzar."""
+        import app.services.document_extraction_service as extraction_module
+
+        fake_pypdf2 = MagicMock()
+        fake_pypdf2.PdfReader.side_effect = Exception("boom")
+        monkeypatch.setattr(extraction_module, "pypdf2", fake_pypdf2)
+
+        file_path = tmp_path / "documento.pdf"
+        file_path.write_bytes(b"%PDF-1.4")
+
+        result = DocumentExtractionService.extract_pdf_to_text_pages(str(file_path))
+
+        assert result == "Error al extraer PDF: boom"

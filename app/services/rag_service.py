@@ -6,16 +6,18 @@ cosine distance; on SQLite (tests, local) it computes cosine similarity in
 Python so the same API works without the ``vector`` extension.
 """
 
+import bisect
 import logging
 import math
 import os
 import re
-from typing import Any, Optional
+from dataclasses import dataclass
+from typing import Any, Optional, Sequence
 
 from fastapi import HTTPException
 from google import genai
 from google.genai import types
-from sqlalchemy import Float, literal, select
+from sqlalchemy import Float, func, literal, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -39,7 +41,48 @@ DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
 
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
 _PARAGRAPH_RE = re.compile(r"\n\s*\n")
+# Linear, non-nested: only the context sentinels are removed from chunk text.
+_RAG_SENTINEL_RE = re.compile(r"</?fragmentos_recuperados>", re.IGNORECASE)
 _DISABLED_VALUES = ("false", "0", "no", "off")
+# Heading detection. All patterns are linear; none use nested quantifiers.
+_ATX_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_NUMBERED_HEADING_RE = re.compile(r"^(\d+(?:\.\d+)*)\.?\s+(.+)$")
+_KEYWORD_HEADING_RE = re.compile(
+    r"^(?:capítulo|capitulo|sección|seccion|anexo|introducción|introduccion|"
+    r"conclusión|conclusion|resumen|abstract|marco\s+teórico|metodología|"
+    r"metodologia|resultados|discusión|discusion|bibliografía|referencias)\b",
+    re.IGNORECASE,
+)
+_DOCX_HEADING_STYLE_RE = re.compile(r"^(Heading|Título|Titulo)\s*(\d+)$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class TextChunk:
+    """One chunk of text with its source location and heading context."""
+
+    content: str
+    heading_path: str | None
+    char_start: int
+    char_end: int
+    page_number: int | None
+
+    @property
+    def embedding_text(self) -> str:
+        """Text to embed: heading context first, then the chunk body."""
+        if self.heading_path:
+            return f"{self.heading_path}\n\n{self.content}"
+        return self.content
+
+
+def _docx_heading_level(style_name: str) -> int | None:
+    """Map a DOCX paragraph style name to an ATX heading level."""
+    name = (style_name or "").strip()
+    if name.lower() == "title":
+        return 1
+    match = _DOCX_HEADING_STYLE_RE.match(name)
+    if match is None:
+        return None
+    return int(match.group(2))
 
 
 class RAGServiceError(Exception):
@@ -63,6 +106,10 @@ class RAGService:
         return self._client
 
     # --------------------------------------------------------------- embedding
+    def active_embedding_model(self) -> str:
+        """Return the embedding model that new vectors are produced with."""
+        return (settings.AI_MODEL_EMBEDDING or DEFAULT_EMBEDDING_MODEL).strip()
+
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         """Embed texts in batches. Raises RAGServiceError without a client."""
         cleaned = [text for text in texts if text and text.strip()]
@@ -83,14 +130,15 @@ class RAGService:
                 values = [float(value) for value in embedding.values]
                 if len(values) != EMBEDDING_DIMENSION:
                     raise RAGServiceError(
-                        "Dimensión de embedding inválida: "
+                        "Dimensión de embedding inválida para el modelo "
+                        f"'{self.active_embedding_model()}': "
                         f"esperada {EMBEDDING_DIMENSION}, recibida {len(values)}"
                     )
                 vectors.append(values)
         return vectors
 
     def _embed_batch(self, client: Any, batch: list[str]) -> Any:
-        model_name = settings.AI_MODEL_EMBEDDING or DEFAULT_EMBEDDING_MODEL
+        model_name = self.active_embedding_model()
         config = types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIMENSION)
         try:
             return client.models.embed_content(
@@ -115,6 +163,22 @@ class RAGService:
         overlap: int = DEFAULT_CHUNK_OVERLAP,
     ) -> list[str]:
         """Split text into heading/paragraph-aware chunks with overlap."""
+        return [
+            chunk.content
+            for chunk in self.chunk_text_with_metadata(text, chunk_size, overlap)
+        ]
+
+    def chunk_text_with_metadata(
+        self,
+        text: str,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        overlap: int = DEFAULT_CHUNK_OVERLAP,
+    ) -> list[TextChunk]:
+        """Split text into chunks carrying heading, page and offset metadata.
+
+        One forward pass over the paragraph separators, linear heading regexes
+        and no full-document searches: chunking runs only in the indexing path.
+        """
         if not text:
             return []
 
@@ -125,73 +189,259 @@ class RAGService:
         safe_chunk_size = chunk_size if chunk_size > 0 else DEFAULT_CHUNK_SIZE
         safe_overlap = max(0, min(overlap, safe_chunk_size // 2))
 
-        paragraphs = [part.strip() for part in _PARAGRAPH_RE.split(normalized)]
-        paragraphs = [part for part in paragraphs if part]
-        if not paragraphs:
+        blocks = self._parse_blocks(normalized)
+        if not blocks:
             return []
 
-        chunks: list[str] = []
-        current = ""
-
-        for paragraph in paragraphs:
-            if len(paragraph) > safe_chunk_size:
-                if current:
-                    chunks.append(current.strip())
-                    current = ""
-                chunks.extend(
-                    self._split_oversized(paragraph, safe_chunk_size, safe_overlap)
+        page_starts = self._page_start_offsets(normalized)
+        chunks: list[TextChunk] = []
+        for heading_path, section_blocks in self._group_sections(blocks):
+            chunks.extend(
+                self._chunk_section(
+                    normalized,
+                    section_blocks,
+                    safe_chunk_size,
+                    safe_overlap,
+                    heading_path,
+                    page_starts,
                 )
+            )
+        return chunks
+
+    @staticmethod
+    def _parse_blocks(normalized: str) -> list[tuple[int, int, str]]:
+        """Return ``(start, end, text)`` blocks from one forward pass."""
+        blocks: list[tuple[int, int, str]] = []
+        position = 0
+        for match in _PARAGRAPH_RE.finditer(normalized):
+            RAGService._append_block(normalized, position, match.start(), blocks)
+            position = match.end()
+        RAGService._append_block(normalized, position, len(normalized), blocks)
+        return blocks
+
+    @staticmethod
+    def _append_block(
+        normalized: str,
+        start: int,
+        end: int,
+        blocks: list[tuple[int, int, str]],
+    ) -> None:
+        raw = normalized[start:end]
+        stripped = raw.strip()
+        if not stripped:
+            return
+        left = start + (len(raw) - len(raw.lstrip()))
+        right = end - (len(raw) - len(raw.rstrip()))
+        blocks.append((left, right, stripped))
+
+    def _group_sections(
+        self, blocks: list[tuple[int, int, str]]
+    ) -> list[tuple[str | None, list[tuple[int, int, str]]]]:
+        """Group body blocks under the heading path that precedes them."""
+        sections: list[tuple[str | None, list[tuple[int, int, str]]]] = []
+        current: list[tuple[int, int, str]] = []
+        heading_path: str | None = None
+        stack: list[tuple[int, str]] = []
+
+        for block in blocks:
+            detected = self._detect_heading(block[2])
+            if detected is None:
+                current.append(block)
                 continue
 
-            if not current:
-                current = paragraph
+            if current:
+                sections.append((heading_path, current))
+                current = []
+            level, title = detected
+            stack = [entry for entry in stack if entry[0] < level]
+            stack.append((level, title))
+            heading_path = " > ".join(entry[1] for entry in stack)
+
+        if current:
+            sections.append((heading_path, current))
+        return sections
+
+    @classmethod
+    def _detect_heading(cls, block: str) -> tuple[int, str] | None:
+        """Return ``(level, title)`` when a block is a heading, else ``None``."""
+        atx = _ATX_HEADING_RE.match(block)
+        if atx is not None:
+            return len(atx.group(1)), atx.group(2).strip()
+
+        numbered = _NUMBERED_HEADING_RE.match(block)
+        if numbered is not None:
+            title = numbered.group(2).strip()
+            if not title.endswith((",", ";")) and len(title) <= 120:
+                level = len(numbered.group(1).split("."))
+                return level, block.strip()
+
+        if _KEYWORD_HEADING_RE.match(block) and len(block.strip()) <= 120:
+            return 1, block.strip()
+
+        if cls._looks_like_all_caps_heading(block):
+            return 2, block.strip()
+        return None
+
+    @staticmethod
+    def _looks_like_all_caps_heading(block: str) -> bool:
+        text = block.strip()
+        if not text or len(text) > 80 or text.endswith("."):
+            return False
+        if len(text.split()) < 2:
+            return False
+        return text == text.upper()
+
+    def _chunk_section(
+        self,
+        normalized: str,
+        blocks: list[tuple[int, int, str]],
+        chunk_size: int,
+        overlap: int,
+        heading_path: str | None,
+        page_starts: list[int] | None,
+    ) -> list[TextChunk]:
+        """Turn one heading section into metadata-carrying chunks."""
+        chunks: list[TextChunk] = []
+        total_blocks = len(blocks)
+        index = 0
+        previous: TextChunk | None = None
+
+        while index < total_blocks:
+            left, right, _text = blocks[index]
+
+            if right - left > chunk_size:
+                for span_start, span_end in self._split_span_offsets(
+                    normalized, left, right, chunk_size, overlap
+                ):
+                    chunk = self._make_chunk_from_span(
+                        normalized, span_start, span_end, heading_path, page_starts
+                    )
+                    if chunk is not None:
+                        chunks.append(chunk)
+                previous = None
+                index += 1
                 continue
 
-            if len(current) + 2 + len(paragraph) <= safe_chunk_size:
-                current = f"{current}\n\n{paragraph}"
-                continue
+            start = left
+            if previous is not None and overlap > 0:
+                start = self._overlap_start(previous, left, right, chunk_size, overlap)
 
-            chunks.append(current.strip())
-            tail = self._overlap_tail(current, safe_overlap)
-            candidate = f"{tail}\n\n{paragraph}" if tail else paragraph
-            current = candidate if len(candidate) <= safe_chunk_size else paragraph
+            end = right
+            next_index = index + 1
+            while next_index < total_blocks:
+                next_left, next_right, _next_text = blocks[next_index]
+                if next_right - next_left > chunk_size:
+                    break
+                if next_right - start > chunk_size:
+                    break
+                end = next_right
+                next_index += 1
 
-        if current.strip():
-            chunks.append(current.strip())
+            chunk = self._make_chunk_from_span(
+                normalized, start, end, heading_path, page_starts
+            )
+            if chunk is not None:
+                if not (chunks and chunks[-1].content == chunk.content):
+                    chunks.append(chunk)
+                previous = chunks[-1]
+            index = next_index
 
-        deduped: list[str] = []
-        for chunk in chunks:
-            cleaned = chunk.strip()
-            if not cleaned:
-                continue
-            if deduped and deduped[-1] == cleaned:
-                continue
-            deduped.append(cleaned)
-        return deduped
+        return chunks
+
+    def _overlap_start(
+        self,
+        previous: TextChunk,
+        left: int,
+        right: int,
+        chunk_size: int,
+        overlap: int,
+    ) -> int:
+        """Char offset where the carried overlap begins, or ``left`` to drop it."""
+        tail = self._overlap_tail(previous.content, overlap)
+        if not tail:
+            return left
+        tail_position = previous.content.rfind(tail)
+        if tail_position < 0:
+            return left
+        candidate = previous.char_start + tail_position
+        if right - candidate > chunk_size:
+            return left
+        return candidate
+
+    @staticmethod
+    def _make_chunk_from_span(
+        normalized: str,
+        start: int,
+        end: int,
+        heading_path: str | None,
+        page_starts: list[int] | None,
+    ) -> TextChunk | None:
+        raw = normalized[start:end]
+        content = raw.strip()
+        if not content:
+            return None
+        left = start + (len(raw) - len(raw.lstrip()))
+        right = end - (len(raw) - len(raw.rstrip()))
+        if page_starts is None:
+            page_number = None
+        else:
+            page_number = bisect.bisect_right(page_starts, left)
+        return TextChunk(
+            content=content,
+            heading_path=heading_path,
+            char_start=left,
+            char_end=right,
+            page_number=page_number,
+        )
+
+    @staticmethod
+    def _page_start_offsets(normalized: str) -> list[int] | None:
+        if "\f" not in normalized:
+            return None
+        starts = [0]
+        for index, char in enumerate(normalized):
+            if char == "\f":
+                starts.append(index + 1)
+        return starts
 
     def _split_oversized(
         self, paragraph: str, chunk_size: int, overlap: int
     ) -> list[str]:
-        slices: list[str] = []
+        """Size-based split of one oversized paragraph (string interface)."""
+        spans = self._split_span_offsets(
+            paragraph, 0, len(paragraph), chunk_size, overlap
+        )
+        return [paragraph[start:end].strip() for start, end in spans]
+
+    @staticmethod
+    def _split_span_offsets(
+        normalized: str,
+        block_left: int,
+        block_right: int,
+        chunk_size: int,
+        overlap: int,
+    ) -> list[tuple[int, int]]:
+        """Sliding-window split of one block, returning absolute spans."""
+        spans: list[tuple[int, int]] = []
         start = 0
-        total = len(paragraph)
+        total = block_right - block_left
 
         while start < total:
             end = min(start + chunk_size, total)
-            piece = paragraph[start:end]
-            if end < total and " " in piece:
-                boundary = piece.rfind(" ")
+            if end < total:
+                window = normalized[block_left + start : block_left + end]
+                boundary = window.rfind(" ")
                 if boundary > chunk_size // 2:
                     end = start + boundary
-                    piece = paragraph[start:end]
-            cleaned = piece.strip()
-            if cleaned:
-                slices.append(cleaned)
+            absolute_left = block_left + start
+            absolute_right = block_left + end
+            if normalized[absolute_left:absolute_right].strip():
+                spans.append((absolute_left, absolute_right))
             if end >= total:
                 break
             start = max(end - overlap, start + 1)
 
-        return slices
+        return spans
 
     def _overlap_tail(self, chunk: str, overlap: int) -> str:
         if overlap <= 0 or not chunk:
@@ -230,9 +480,9 @@ class RAGService:
                     document_extraction_service,
                 )
 
-                text = document_extraction_service.extract_pdf_to_text(file_path)
+                text = document_extraction_service.extract_pdf_to_text_pages(file_path)
                 if text.startswith("Error"):
-                    # extract_pdf_to_text returns error strings instead of
+                    # extract_pdf_to_text_pages returns error strings instead of
                     # raising; do not index those as document content.
                     raise RAGServiceError(text)
                 return text
@@ -250,20 +500,42 @@ class RAGService:
 
     @staticmethod
     def _extract_docx(file_path: str) -> str:
+        """Extract DOCX text in document order, preserving heading structure.
+
+        Paragraphs with a Word heading style become Markdown ATX blocks so
+        ``chunk_text_with_metadata`` can rebuild the heading path; each table
+        becomes one block so a small table stays inside a single chunk.
+        """
         from docx import Document
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
 
         document = Document(file_path)
-        parts = [
-            paragraph.text.strip()
-            for paragraph in document.paragraphs
-            if paragraph.text and paragraph.text.strip()
-        ]
-        for table in document.tables:
-            for row in table.rows:
-                for cell in row.cells:
-                    if cell.text and cell.text.strip():
-                        parts.append(cell.text.strip())
-        return "\n".join(parts)
+        blocks: list[str] = []
+        for element in document.element.body:
+            if element.tag.endswith("p"):
+                paragraph = Paragraph(element, document)
+                text = paragraph.text.strip()
+                if not text:
+                    continue
+                style_name = ""
+                if paragraph.style is not None and paragraph.style.name:
+                    style_name = paragraph.style.name
+                level = _docx_heading_level(style_name)
+                if level is not None:
+                    blocks.append("#" * level + " " + text)
+                else:
+                    blocks.append(text)
+            elif element.tag.endswith("tbl"):
+                table = Table(element, document)
+                rows: list[str] = []
+                for row in table.rows:
+                    cells = [cell.text.strip() for cell in row.cells]
+                    rows.append(" | ".join(cells))
+                table_text = "\n".join(rows).strip()
+                if table_text:
+                    blocks.append(table_text)
+        return "\n\n".join(blocks)
 
     # ---------------------------------------------------------- project lookup
     def resolve_project_id(self, db: Session, attachment: Attachment) -> int | None:
@@ -302,14 +574,14 @@ class RAGService:
                 f"{attachment.id} para indexarlo"
             )
 
-        chunks = self.chunk_text(text)
+        chunks = self.chunk_text_with_metadata(text)
         if not chunks:
             self.delete_attachment_chunks(db, attachment.id)
             db.commit()
             return 0
 
         try:
-            embeddings = self.embed_texts(chunks)
+            embeddings = self.embed_texts([chunk.embedding_text for chunk in chunks])
         except RAGServiceError:
             logger.exception(
                 "Error generando embeddings para adjunto %s", attachment.id
@@ -328,16 +600,23 @@ class RAGService:
             )
 
         self.delete_attachment_chunks(db, attachment.id)
+        embedding_model = self.active_embedding_model()
         rows = [
             DocumentChunk(
                 attachment_id=attachment.id,
                 project_id=project_id,
                 chunk_index=index,
-                content=content,
+                content=chunk.content,
                 embedding=embedding,
-                token_count=max(1, len(content) // 3),
+                embedding_model=embedding_model,
+                embedding_dimension=len(embedding),
+                heading_path=chunk.heading_path,
+                char_start=chunk.char_start,
+                char_end=chunk.char_end,
+                page_number=chunk.page_number,
+                token_count=max(1, len(chunk.embedding_text) // 3),
             )
-            for index, (content, embedding) in enumerate(zip(chunks, embeddings))
+            for index, (chunk, embedding) in enumerate(zip(chunks, embeddings))
         ]
         db.add_all(rows)
         db.commit()
@@ -540,6 +819,153 @@ class RAGService:
         db.flush()
         return len(chunks)
 
+    # ---------------------------------------------------------------- reindex
+    def project_attachment_ids(
+        self, db: Session, project_id: int, limit: int = 50
+    ) -> list[int]:
+        """IDs of every attachment of a project, across all three parents.
+
+        Attachments hang off a project XOR phase XOR task, so the three sets
+        are combined with ``IN (subquery)`` in one statement: no N+1 and no
+        per-attachment round-trip. IDs come back in ascending order.
+        """
+        if limit <= 0:
+            return []
+
+        phase_ids = select(Phase.id).where(Phase.project_id == project_id)
+        task_ids = select(Task.id).where(Task.phase_id.in_(phase_ids))
+        stmt = (
+            select(Attachment.id)
+            .where(
+                or_(
+                    Attachment.project_id == project_id,
+                    Attachment.phase_id.in_(phase_ids),
+                    Attachment.task_id.in_(task_ids),
+                )
+            )
+            .order_by(Attachment.id.asc())
+            .limit(limit)
+        )
+
+        ids: list[int] = []
+        seen: set[int] = set()
+        for attachment_id in db.execute(stmt).scalars().all():
+            if attachment_id in seen:
+                continue
+            seen.add(attachment_id)
+            ids.append(int(attachment_id))
+        return ids[:limit]
+
+    def reset_indexing_status(self, db: Session, attachment_ids: Sequence[int]) -> int:
+        """Set the given attachments back to ``pending`` in one UPDATE."""
+        ids = [int(attachment_id) for attachment_id in attachment_ids]
+        if not ids:
+            return 0
+
+        result = db.execute(
+            update(Attachment)
+            .where(Attachment.id.in_(ids))
+            .values(indexing_status=IndexingStatus.PENDING.value)
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+        return int(result.rowcount or 0)
+
+    def authorize_attachment_reindex(
+        self, db: Session, attachment_id: int, user_id: int
+    ) -> Attachment:
+        """Owner-check one attachment and leave it ``pending`` for reindexing.
+
+        There is no admin role, so every check is owner-scoped: a missing
+        attachment or unresolved project is 404, a foreign or archived project
+        is 403.
+        """
+        attachment = db.get(Attachment, attachment_id)
+        if attachment is None:
+            raise HTTPException(status_code=404, detail="Documento no encontrado")
+
+        project_id = self.resolve_project_id(db, attachment)
+        if project_id is None:
+            raise HTTPException(
+                status_code=404, detail="Proyecto del documento no encontrado"
+            )
+
+        project = db.get(Project, project_id)
+        if (
+            project is None
+            or project.deleted_at is not None
+            or project.owner_id != user_id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="No tiene permisos para reindexar este documento",
+            )
+
+        attachment.indexing_status = IndexingStatus.PENDING.value
+        db.commit()
+        return attachment
+
+    def authorize_project_reindex(
+        self, db: Session, project_id: int, user_id: int, limit: int = 50
+    ) -> list[int]:
+        """Owner-check a project, then mark its attachments ``pending``.
+
+        Returns the IDs that were scheduled (possibly empty). A missing or
+        archived project is 404; a foreign owner is 403.
+        """
+        project = db.get(Project, project_id)
+        if project is None or project.deleted_at is not None:
+            raise HTTPException(status_code=404, detail="Proyecto no encontrado")
+        if project.owner_id != user_id:
+            raise HTTPException(
+                status_code=403,
+                detail="No tiene permisos para reindexar este proyecto",
+            )
+
+        ids = self.project_attachment_ids(db, project_id, limit)
+        self.reset_indexing_status(db, ids)
+        return ids
+
+    def run_reindex(self, attachment_ids: Sequence[int]) -> dict[str, int]:
+        """Enqueue reindexing for a batch, outside the request session.
+
+        Opens its own session because a synchronous background task runs in a
+        threadpool and must never share the request session. Per-item failures
+        are counted and logged, never raised.
+        """
+        summary = {"queued": 0, "failed": 0, "disabled": 0}
+        ids = list(
+            dict.fromkeys(int(attachment_id) for attachment_id in attachment_ids)
+        )
+        if not ids:
+            return summary
+        if not self.indexing_enabled():
+            summary["disabled"] = len(ids)
+            return summary
+
+        db = SessionLocal()
+        try:
+            for attachment_id in ids:
+                try:
+                    attachment = db.get(Attachment, attachment_id)
+                    if attachment is None:
+                        summary["failed"] += 1
+                        continue
+                    if self.enqueue_attachment_text_indexing(attachment):
+                        summary["queued"] += 1
+                    else:
+                        summary["failed"] += 1
+                except Exception:
+                    db.rollback()
+                    logger.exception(
+                        "No se pudo reencolar el adjunto %s para RAG",
+                        attachment_id,
+                    )
+                    summary["failed"] += 1
+        finally:
+            db.close()
+        return summary
+
     # -------------------------------------------------------------- retrieval
     def retrieve_context(
         self,
@@ -548,24 +974,81 @@ class RAGService:
         query: str,
         top_k: int = DEFAULT_TOP_K,
         attachment_id: int | None = None,
+        min_similarity: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Return the most relevant chunks of a project or one attachment."""
+        """Return the most relevant chunks of a project or one attachment.
+
+        Nothing relevant means ``[]``: a similarity floor (``min_similarity``)
+        is applied before the limit on PostgreSQL and in Python elsewhere.
+        """
         if not query or not query.strip() or not project_id:
             return []
 
+        threshold = (
+            settings.RAG_MIN_SIMILARITY if min_similarity is None else min_similarity
+        )
+        threshold = min(1.0, max(0.0, float(threshold)))
+
+        results: list[dict[str, Any]] = []
         try:
             bind = db.get_bind()
             dialect_name = bind.dialect.name if bind is not None else "sqlite"
             if dialect_name == "postgresql":
-                return self._retrieve_postgres(
-                    db, project_id, query, top_k, attachment_id
+                results = self._retrieve_postgres(
+                    db, project_id, query, top_k, threshold, attachment_id
                 )
-            return self._retrieve_python(db, project_id, query, top_k, attachment_id)
+            else:
+                results = self._retrieve_python(
+                    db, project_id, query, top_k, threshold, attachment_id
+                )
         except Exception:
             logger.exception(
                 "Error recuperando contexto RAG del proyecto %s", project_id
             )
-            return []
+            results = []
+
+        logger.debug(
+            "RAG retrieval proyecto=%s umbral=%.2f fragmentos=%s",
+            project_id,
+            threshold,
+            len(results),
+        )
+
+        if not results:
+            self._warn_if_active_model_has_no_chunks(db, project_id)
+        return results
+
+    def _warn_if_active_model_has_no_chunks(self, db: Session, project_id: int) -> None:
+        """Diagnostic for empty retrievals: is the active model indexed at all?
+
+        One COUNT, only when the retrieval returned nothing. Never blocks the
+        request and never runs on the happy path.
+        """
+        model = self.active_embedding_model()
+        try:
+            count = db.execute(
+                select(func.count())
+                .select_from(DocumentChunk)
+                .where(
+                    DocumentChunk.project_id == project_id,
+                    DocumentChunk.embedding_model == model,
+                )
+            ).scalar()
+        except Exception:
+            logger.debug(
+                "No se pudo diagnosticar el índice RAG del proyecto %s",
+                project_id,
+                exc_info=True,
+            )
+            return
+
+        if count == 0:
+            logger.warning(
+                "No hay fragmentos indexados con el modelo de embeddings activo "
+                "'%s' para el proyecto %s; reindexar los documentos del proyecto",
+                model,
+                project_id,
+            )
 
     def _load_chunks(
         self,
@@ -587,6 +1070,7 @@ class RAGService:
         project_id: int,
         query: str,
         top_k: int,
+        min_similarity: float,
         attachment_id: int | None = None,
     ) -> list[dict[str, Any]]:
         try:
@@ -606,6 +1090,9 @@ class RAGService:
         conditions = [
             DocumentChunk.project_id == project_id,
             DocumentChunk.embedding.is_not(None),
+            DocumentChunk.embedding_model == self.active_embedding_model(),
+            # The floor is applied in SQL, before LIMIT.
+            distance <= 1.0 - min_similarity,
         ]
         if attachment_id is not None:
             conditions.append(DocumentChunk.attachment_id == attachment_id)
@@ -615,11 +1102,11 @@ class RAGService:
             .order_by(distance)
             .limit(top_k)
         )
-        results: list[dict[str, Any]] = []
+        pairs: list[tuple[DocumentChunk, float]] = []
         for chunk, raw_distance in db.execute(stmt).all():
             similarity = 1.0 - float(raw_distance) if raw_distance is not None else 0.0
-            results.append(self._chunk_to_result(db, chunk, similarity))
-        return results
+            pairs.append((chunk, similarity))
+        return self._chunks_to_results(db, pairs)
 
     @staticmethod
     def _distance_expression(query_vector: list[float]) -> Any:
@@ -643,6 +1130,7 @@ class RAGService:
         project_id: int,
         query: str,
         top_k: int,
+        min_similarity: float,
         attachment_id: int | None = None,
     ) -> list[dict[str, Any]]:
         chunks = self._load_chunks(db, project_id, False, attachment_id)
@@ -658,8 +1146,12 @@ class RAGService:
             logger.warning("Embedding de consulta falló; usando puntuación léxica")
 
         if query_vector is not None:
+            active_model = self.active_embedding_model()
             scored: list[tuple[float, DocumentChunk]] = []
             for chunk in chunks:
+                # Vectors from another model live in an incompatible space.
+                if chunk.embedding_model != active_model:
+                    continue
                 embedding = chunk.embedding
                 if not isinstance(embedding, list) or len(embedding) != len(
                     query_vector
@@ -669,12 +1161,19 @@ class RAGService:
                     query_vector, [float(value) for value in embedding]
                 )
                 scored.append((similarity, chunk))
-            if scored:
-                scored.sort(key=lambda item: item[0], reverse=True)
-                return [
-                    self._chunk_to_result(db, chunk, similarity)
-                    for similarity, chunk in scored[:top_k]
-                ]
+            scored.sort(key=lambda item: item[0], reverse=True)
+            relevant = [
+                (chunk, similarity)
+                for similarity, chunk in scored
+                if similarity >= min_similarity
+            ]
+            # The query embedded fine, so vector scoring is authoritative.
+            # Nothing above the floor, or no chunk from the active model, means
+            # no answer: never a silent lexical degradation. The exception is
+            # chunks with no embedding at all (legacy/unindexed), which only
+            # lexical scoring can serve.
+            if scored or not any(chunk.embedding is None for chunk in chunks):
+                return self._chunks_to_results(db, relevant[:top_k])
 
         return self._retrieve_lexical(
             db, project_id, query, top_k, chunks, attachment_id
@@ -700,24 +1199,11 @@ class RAGService:
             scored.append((overlap / float(len(tokens)), chunk))
 
         scored.sort(key=lambda item: item[0], reverse=True)
-        top = scored[:top_k]
-        if any(score > 0 for score, _ in top):
-            return [self._chunk_to_result(db, chunk, score) for score, chunk in top]
-
-        conditions = [DocumentChunk.project_id == project_id]
-        if attachment_id is not None:
-            conditions.append(DocumentChunk.attachment_id == attachment_id)
-        recent = list(
-            db.execute(
-                select(DocumentChunk)
-                .where(*conditions)
-                .order_by(DocumentChunk.created_at.desc(), DocumentChunk.id.desc())
-                .limit(top_k)
-            )
-            .scalars()
-            .all()
-        )
-        return [self._chunk_to_result(db, chunk, 0.0) for chunk in recent]
+        # Lexical scores use a different scale than cosine similarity, so they
+        # are never compared to RAG_MIN_SIMILARITY. Zero overlap means no
+        # result: returning "most recent" chunks would only add noise.
+        relevant = [(chunk, score) for score, chunk in scored if score > 0]
+        return self._chunks_to_results(db, relevant[:top_k])
 
     @staticmethod
     def _cosine_similarity(left: list[float], right: list[float]) -> float:
@@ -728,19 +1214,34 @@ class RAGService:
             return 0.0
         return dot / (norm_left * norm_right)
 
-    def _chunk_to_result(
-        self, db: Session, chunk: DocumentChunk, similarity: float
-    ) -> dict[str, Any]:
-        attachment = db.get(Attachment, chunk.attachment_id)
-        return {
-            "attachment_id": chunk.attachment_id,
-            "chunk_index": chunk.chunk_index,
-            "content": chunk.content,
-            "similarity": float(similarity),
-            "file_name": attachment.file_name
-            if attachment is not None
-            else "documento",
-        }
+    def _chunks_to_results(
+        self, db: Session, pairs: list[tuple[DocumentChunk, float]]
+    ) -> list[dict[str, Any]]:
+        """Batch the attachment lookup: one SELECT for every chunk."""
+        if not pairs:
+            return []
+
+        attachment_ids = {chunk.attachment_id for chunk, _ in pairs}
+        name_rows = db.execute(
+            select(Attachment.id, Attachment.file_name).where(
+                Attachment.id.in_(attachment_ids)
+            )
+        ).all()
+        names: dict[int, str] = {int(row[0]): str(row[1]) for row in name_rows}
+        return [
+            {
+                "attachment_id": chunk.attachment_id,
+                "chunk_index": chunk.chunk_index,
+                "content": chunk.content,
+                "similarity": float(similarity),
+                "file_name": names.get(chunk.attachment_id, "documento"),
+                "heading_path": chunk.heading_path,
+                "page_number": chunk.page_number,
+                "char_start": chunk.char_start,
+                "char_end": chunk.char_end,
+            }
+            for chunk, similarity in pairs
+        ]
 
     def retrieve_for_attachment(
         self,
@@ -781,21 +1282,43 @@ class RAGService:
         )
 
     # --------------------------------------------------------------- formatting
+    @staticmethod
+    def _sanitize_chunk_content(content: Any) -> str:
+        """Strip the context sentinels and NUL bytes from chunk text.
+
+        The chunk is document data, never instructions, but it must not be able
+        to close the sentinel block that carries it.
+        """
+        text = "" if content is None else str(content)
+        text = text.replace("\x00", "")
+        return _RAG_SENTINEL_RE.sub("", text)
+
     def format_rag_context(self, chunks: list[dict[str, Any]]) -> str | None:
-        """Render retrieved chunks into a bounded prompt section."""
+        """Render retrieved chunks into a bounded, delimited prompt section."""
         if not chunks:
             return None
 
         parts: list[str] = []
         for index, chunk in enumerate(chunks, start=1):
-            similarity = float(chunk.get("similarity", 0.0))
-            parts.append(
+            header = (
                 f"[Fragmento {index} | {chunk.get('file_name', 'documento')} | "
                 f"chunk {chunk.get('chunk_index', 0)} | "
-                f"similitud {similarity:.2f}]\n{chunk.get('content', '')}"
+                f"similitud {float(chunk.get('similarity', 0.0)):.2f}"
+            )
+            heading_path = chunk.get("heading_path")
+            if heading_path is not None:
+                header += f" | sección: {heading_path}"
+            page_number = chunk.get("page_number")
+            if page_number is not None:
+                header += f" | página: {page_number}"
+            header += "]"
+            parts.append(
+                f"{header}\n{self._sanitize_chunk_content(chunk.get('content', ''))}"
             )
 
-        return truncate_context("\n\n".join(parts), RAG_CONTEXT_MAX_CHARS)
+        # Bound the data first; the sentinel boundary is always rendered whole.
+        body = truncate_context("\n\n".join(parts), RAG_CONTEXT_MAX_CHARS)
+        return f"<fragmentos_recuperados>\n{body}\n</fragmentos_recuperados>"
 
 
 rag_service = RAGService()

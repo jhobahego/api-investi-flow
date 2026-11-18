@@ -4,7 +4,8 @@ from unittest.mock import patch
 import pytest
 
 from app.database import Base
-from tests.test_db_config import client, engine
+from app.models.attachment import Attachment
+from tests.test_db_config import TestingSessionLocal, client, engine
 
 
 @pytest.fixture(autouse=True)
@@ -1012,3 +1013,75 @@ class TestAttachmentEndpoints:
         )
         assert response.status_code == 400
         assert "demasiado grande" in response.json()["detail"]
+
+    # Tests para reindexado RAG de un adjunto
+    ENQUEUE_TARGET = (
+        "app.services.rag_service.rag_service.enqueue_attachment_text_indexing"
+    )
+    RUN_REINDEX_TARGET = "app.services.rag_service.rag_service.run_reindex"
+
+    def upload_project_document(self, headers, project_id, filename="reindex.pdf"):
+        """Sube un documento sin disparar el indexado real."""
+        with patch(self.ENQUEUE_TARGET, return_value=False):
+            response = client.post(
+                f"/api/v1/proyectos/{project_id}/documentos",
+                headers=headers,
+                files={"file": self.create_test_pdf_file(filename)},
+            )
+        assert response.status_code == 201
+        return response.json()
+
+    def test_reindex_document_returns_202_and_sets_pending(self):
+        """El dueño obtiene 202, el estado queda pending y se agenda el trabajo"""
+        headers, _ = self.create_test_user_and_login()
+        project = self.create_test_project(headers)
+        attachment = self.upload_project_document(headers, project["id"])
+
+        with TestingSessionLocal() as db:
+            stored = db.get(Attachment, attachment["id"])
+            assert stored is not None
+            stored.indexing_status = "indexed"
+            db.commit()
+
+        with patch(self.RUN_REINDEX_TARGET) as run_reindex:
+            response = client.post(
+                f"/api/v1/documentos/{attachment['id']}/reindex", headers=headers
+            )
+
+        assert response.status_code == 202
+        assert response.json() == {
+            "attachment_id": attachment["id"],
+            "status": "queued",
+        }
+        run_reindex.assert_called_once_with([attachment["id"]])
+
+        with TestingSessionLocal() as db:
+            stored = db.get(Attachment, attachment["id"])
+            assert stored is not None
+            assert stored.indexing_status == "pending"
+
+    def test_reindex_document_missing_returns_404(self):
+        """Un id inexistente devuelve 404 y no agenda trabajo"""
+        headers, _ = self.create_test_user_and_login()
+
+        with patch(self.RUN_REINDEX_TARGET) as run_reindex:
+            response = client.post("/api/v1/documentos/999999/reindex", headers=headers)
+
+        assert response.status_code == 404
+        run_reindex.assert_not_called()
+
+    def test_reindex_document_foreign_owner_returns_403(self):
+        """Un usuario ajeno no puede reindexar el documento"""
+        headers1, _ = self.create_test_user_and_login("reindex_owner@example.com")
+        project = self.create_test_project(headers1)
+        attachment = self.upload_project_document(headers1, project["id"], "owner.pdf")
+
+        headers2, _ = self.create_test_user_and_login("reindex_other@example.com")
+
+        with patch(self.RUN_REINDEX_TARGET) as run_reindex:
+            response = client.post(
+                f"/api/v1/documentos/{attachment['id']}/reindex", headers=headers2
+            )
+
+        assert response.status_code == 403
+        run_reindex.assert_not_called()

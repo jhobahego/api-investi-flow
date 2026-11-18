@@ -17,6 +17,7 @@ from app.core.ai_prompts import (
     BIBLIOGRAPHY_SYSTEM_PROMPT,
     CHAT_SYSTEM_PROMPT,
     CITATIONS_SYSTEM_PROMPT,
+    NO_RAG_FRAGMENTS_MESSAGE,
     SUGGESTIONS_SYSTEM_PROMPT,
     TITLE_GENERATION_PROMPT,
 )
@@ -220,7 +221,7 @@ class AIService:
             system_prompt = CHAT_SYSTEM_PROMPT.format(
                 project_context=project_context
                 or "No hay información específica del proyecto disponible.",
-                rag_context=rag_context or "No hay fragmentos recuperados.",
+                rag_context=rag_context or NO_RAG_FRAGMENTS_MESSAGE,
             )
 
             # Construir el contenido con historial y mensaje actual
@@ -313,7 +314,7 @@ class AIService:
             # Construir el prompt con todos los contextos
             prompt = SUGGESTIONS_SYSTEM_PROMPT.format(
                 project_context=project_ctx,
-                rag_context=rag_context or "No hay fragmentos recuperados.",
+                rag_context=rag_context or NO_RAG_FRAGMENTS_MESSAGE,
                 hierarchical_context=hierarchical_ctx,
                 bibliography_context=bibliography_ctx,
                 document_content=document_ctx,

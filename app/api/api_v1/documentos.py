@@ -3,7 +3,7 @@ Endpoints para extracción y gestión de contenido de documentos
 """
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_current_user, get_db
@@ -326,3 +326,33 @@ async def search_document_content(
         top_k=top_k,
     )
     return {"attachment_id": attachment_id, "query": q, "results": results}
+
+
+@router.post(
+    "/{attachment_id}/reindex",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def reindex_document(
+    attachment_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """
+    Reencola el indexado RAG de un documento.
+
+    La autorización y el cambio a `pending` ocurren dentro de la petición; la
+    extracción y el encolado corren en un background task con su propia sesión,
+    por lo que la respuesta no espera a la lectura del archivo.
+
+    Raises:
+        HTTPException 404: Si el documento o su proyecto no existen
+        HTTPException 403: Si el usuario no es propietario del proyecto
+    """
+    rag_service.authorize_attachment_reindex(
+        db,
+        attachment_id=attachment_id,
+        user_id=current_user.id,
+    )
+    background_tasks.add_task(rag_service.run_reindex, [attachment_id])
+    return {"attachment_id": attachment_id, "status": "queued"}
