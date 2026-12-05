@@ -8,7 +8,7 @@ import pytest
 from fastapi import HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
-from app.models.attachment import Attachment, FileType
+from app.models.attachment import Attachment, FileType, IndexingStatus
 from app.schemas.attachment import AttachmentUpdate
 from app.services.attachment_service import AttachmentService
 from app.utils.file_utils import FileValidationError
@@ -580,3 +580,212 @@ class TestAttachmentService:
 
         assert exc_info.value.status_code == 400
         assert "Tipo de entidad padre no válido" in str(exc_info.value.detail)
+
+
+class TestReplaceAttachmentFile:
+    """Pruebas para AttachmentService.replace_attachment_file"""
+
+    def setup_method(self):
+        self.service = AttachmentService()
+        self.mock_db = Mock(spec=Session)
+
+    def create_upload_file(
+        self,
+        filename="restored.pdf",
+        content=b"restored content",
+        content_type="application/pdf",
+    ):
+        mock_file = Mock(spec=UploadFile)
+        mock_file.filename = filename
+        mock_file.content_type = content_type
+        mock_file.file = io.BytesIO(content)
+        return mock_file
+
+    def create_attachment(self, tmp_path, *, stored_name="original.pdf"):
+        target = tmp_path / stored_name
+        target.write_bytes(b"original bytes")
+        file_type = FileType.DOCX if target.suffix == ".docx" else FileType.PDF
+        attachment = Attachment(
+            file_name="original.pdf",
+            file_path=str(target),
+            file_type=file_type,
+            file_size=len(b"original bytes"),
+            indexing_status=IndexingStatus.INDEXED.value,
+            project_id=1,
+        )
+        return attachment, target
+
+    def test_rejects_zero_byte_upload_before_writing_or_changing_metadata(
+        self, tmp_path
+    ):
+        attachment, target = self.create_attachment(tmp_path)
+        original_metadata = (
+            attachment.file_name,
+            attachment.file_type,
+            attachment.file_size,
+            attachment.indexing_status,
+            attachment.file_path,
+        )
+        upload = self.create_upload_file(content=b"")
+
+        with pytest.raises(HTTPException) as exc_info:
+            self.service.replace_attachment_file(self.mock_db, attachment, upload)
+
+        assert exc_info.value.status_code == 400
+        assert target.read_bytes() == b"original bytes"
+        assert original_metadata == (
+            attachment.file_name,
+            attachment.file_type,
+            attachment.file_size,
+            attachment.indexing_status,
+            attachment.file_path,
+        )
+        self.mock_db.commit.assert_not_called()
+
+    def test_rejects_legacy_doc_upload_before_saving(self, tmp_path):
+        attachment, target = self.create_attachment(
+            tmp_path, stored_name="original.docx"
+        )
+        original_type = attachment.file_type
+        upload = self.create_upload_file(
+            filename="legacy.doc",
+            content=b"legacy doc content",
+            content_type="application/msword",
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            self.service.replace_attachment_file(self.mock_db, attachment, upload)
+
+        assert exc_info.value.status_code == 400
+        assert target.read_bytes() == b"original bytes"
+        assert attachment.file_type is original_type
+        self.mock_db.commit.assert_not_called()
+
+    def test_rejects_upload_format_mismatch_without_changing_file_type(self, tmp_path):
+        attachment, target = self.create_attachment(tmp_path)  # stored .pdf
+        original_type = attachment.file_type
+        original_path = attachment.file_path
+        upload = self.create_upload_file(
+            filename="restored.docx",
+            content=b"docx content",
+            content_type=(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            ),
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            self.service.replace_attachment_file(self.mock_db, attachment, upload)
+
+        assert exc_info.value.status_code == 400
+        assert target.read_bytes() == b"original bytes"
+        assert attachment.file_type is original_type
+        assert attachment.file_path == original_path
+        self.mock_db.commit.assert_not_called()
+
+    def test_rejects_docx_upload_for_pdf_stored_path(self, tmp_path):
+        attachment, _ = self.create_attachment(tmp_path, stored_name="original.pdf")
+        original_type = attachment.file_type
+        upload = self.create_upload_file(
+            filename="restored.docx",
+            content=b"docx content",
+            content_type=(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            ),
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            self.service.replace_attachment_file(self.mock_db, attachment, upload)
+
+        assert exc_info.value.status_code == 400
+        assert attachment.file_type is original_type
+        self.mock_db.commit.assert_not_called()
+
+    def test_accepts_matching_pdf_restore(self, tmp_path):
+        attachment, target = self.create_attachment(
+            tmp_path, stored_name="original.pdf"
+        )
+        original_path = attachment.file_path
+        upload = self.create_upload_file(
+            filename="restored.pdf", content=b"new pdf bytes"
+        )
+
+        result = self.service.replace_attachment_file(self.mock_db, attachment, upload)
+
+        assert target.read_bytes() == b"new pdf bytes"
+        assert result.file_path == original_path
+        assert result.file_type is FileType.PDF
+        assert result.file_name == "restored.pdf"
+        assert result.file_size == len(b"new pdf bytes")
+        assert result.indexing_status == IndexingStatus.PENDING.value
+        self.mock_db.commit.assert_called_once()
+
+    def test_accepts_matching_docx_restore(self, tmp_path):
+        attachment, target = self.create_attachment(
+            tmp_path, stored_name="original.docx"
+        )
+        upload = self.create_upload_file(
+            filename="restored.docx",
+            content=b"new docx bytes",
+            content_type=(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            ),
+        )
+
+        result = self.service.replace_attachment_file(self.mock_db, attachment, upload)
+
+        assert target.read_bytes() == b"new docx bytes"
+        assert result.file_type is FileType.DOCX
+        assert target.suffix == ".docx"
+        self.mock_db.commit.assert_called_once()
+
+    def test_restores_previous_file_and_metadata_on_staging_write_failure(
+        self, tmp_path
+    ):
+        attachment, target = self.create_attachment(tmp_path)
+        original_metadata = (
+            attachment.file_name,
+            attachment.file_type,
+            attachment.file_size,
+            attachment.indexing_status,
+        )
+        upload = self.create_upload_file(content=b"new pdf bytes")
+
+        with patch.object(
+            self.service, "_save_file", side_effect=Exception("disk full")
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                self.service.replace_attachment_file(self.mock_db, attachment, upload)
+
+        assert exc_info.value.status_code == 500
+        assert target.read_bytes() == b"original bytes"
+        assert original_metadata == (
+            attachment.file_name,
+            attachment.file_type,
+            attachment.file_size,
+            attachment.indexing_status,
+        )
+        self.mock_db.commit.assert_not_called()
+
+    def test_restores_previous_file_and_metadata_on_commit_failure(self, tmp_path):
+        attachment, target = self.create_attachment(tmp_path)
+        original_metadata = (
+            attachment.file_name,
+            attachment.file_type,
+            attachment.file_size,
+            attachment.indexing_status,
+        )
+        upload = self.create_upload_file(content=b"new pdf bytes")
+        self.mock_db.commit.side_effect = Exception("db down")
+
+        with pytest.raises(HTTPException) as exc_info:
+            self.service.replace_attachment_file(self.mock_db, attachment, upload)
+
+        assert exc_info.value.status_code == 500
+        assert target.read_bytes() == b"original bytes"
+        assert original_metadata == (
+            attachment.file_name,
+            attachment.file_type,
+            attachment.file_size,
+            attachment.indexing_status,
+        )
+        self.mock_db.rollback.assert_called()

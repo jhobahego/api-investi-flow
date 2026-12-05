@@ -13,6 +13,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_current_user, get_db
@@ -24,6 +25,7 @@ from app.schemas.document import (
     DocumentPreviewResponse,
     DocumentUpdateContent,
 )
+from app.schemas.reindex import ReindexUploadResponse
 from app.services.document_extraction_service import document_extraction_service
 from app.services.document_generation_service import document_generation_service
 from app.services.rag_service import rag_service
@@ -370,6 +372,7 @@ async def reindex_document(
 @router.post(
     "/{attachment_id}/reindex/upload",
     status_code=status.HTTP_202_ACCEPTED,
+    response_model=ReindexUploadResponse,
 )
 async def reindex_document_with_upload(
     attachment_id: int,
@@ -377,7 +380,7 @@ async def reindex_document_with_upload(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-) -> dict[str, Any]:
+) -> ReindexUploadResponse:
     """
     Restaura el archivo físico de un documento y reencola su indexado RAG.
 
@@ -393,12 +396,16 @@ async def reindex_document_with_upload(
     """
     from app.services.attachment_service import attachment_service
 
-    attachment = rag_service.authorize_attachment_reindex(
+    # Trabajo síncrono fuera del event loop; la sesión DB se usa un hilo a la vez
+    attachment = await run_in_threadpool(
+        rag_service.authorize_attachment_reindex,
         db,
         attachment_id=attachment_id,
         user_id=current_user.id,
         mark_pending=False,
     )
-    attachment_service.replace_attachment_file(db, attachment, file)
+    await run_in_threadpool(
+        attachment_service.replace_attachment_file, db, attachment, file
+    )
     background_tasks.add_task(rag_service.run_reindex, [attachment_id])
-    return {"attachment_id": attachment_id, "status": "queued"}
+    return ReindexUploadResponse(attachment_id=attachment_id, status="queued")

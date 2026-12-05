@@ -1,5 +1,6 @@
 import io
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -1202,3 +1203,71 @@ class TestAttachmentEndpoints:
             assert not file_path.exists()
         finally:
             file_path.unlink(missing_ok=True)
+
+
+class TestReindexUploadThreadpool:
+    """POST /documentos/{id}/reindex/upload offloads sync work sequentially"""
+
+    def create_test_user_and_login(self, email="tp@example.com"):
+        user_data = {
+            "email": email,
+            "full_name": "Test User",
+            "password": "Test123456",
+            "phone_number": "+573001239999",
+        }
+        register_response = client.post("/api/v1/auth/register", json=user_data)
+        assert register_response.status_code == 201
+        login_response = client.post(
+            "/api/v1/auth/login", data={"username": email, "password": "Test123456"}
+        )
+        assert login_response.status_code == 200
+        token = login_response.json()["access_token"]
+        return {"Authorization": f"Bearer {token}"}
+
+    def test_reindex_upload_runs_threadpool_calls_sequentially_on_one_session(self):
+        headers = self.create_test_user_and_login()
+        calls: list[tuple[str, tuple, dict]] = []
+
+        async def fake_run_in_threadpool(func, *args, **kwargs):
+            calls.append((func.__name__, args, kwargs))
+            if func.__name__ == "authorize_attachment_reindex":
+                return SimpleNamespace(id=123)
+            return None
+
+        with patch(
+            "app.api.api_v1.documentos.run_in_threadpool",
+            new=fake_run_in_threadpool,
+        ):
+            with patch("app.services.rag_service.rag_service.run_reindex"):
+                response = client.post(
+                    "/api/v1/documentos/123/reindex/upload",
+                    headers=headers,
+                    files={
+                        "file": ("doc.pdf", io.BytesIO(b"content"), "application/pdf")
+                    },
+                )
+
+        assert response.status_code == 202
+        assert response.json() == {"attachment_id": 123, "status": "queued"}
+
+        assert len(calls) == 2
+        first_name, first_args, first_kwargs = calls[0]
+        second_name, second_args, second_kwargs = calls[1]
+
+        assert first_name == "authorize_attachment_reindex"
+        assert first_kwargs["mark_pending"] is False
+        assert first_kwargs["attachment_id"] == 123
+
+        assert second_name == "replace_attachment_file"
+        # Sequential: authorize completes before replace starts
+        assert first_args[0] is second_args[0]  # same DB session, one thread at a time
+
+
+def test_reindex_upload_response_schema():
+    from app.schemas.reindex import ReindexUploadResponse
+
+    schema = ReindexUploadResponse(attachment_id=5, status="queued")
+    assert schema.model_dump() == {"attachment_id": 5, "status": "queued"}
+    assert set(ReindexUploadResponse.model_fields) == {"attachment_id", "status"}
+    assert ReindexUploadResponse.model_fields["attachment_id"].annotation is int
+    assert ReindexUploadResponse.model_fields["status"].annotation is str
