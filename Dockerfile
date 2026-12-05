@@ -8,12 +8,10 @@ ENV POETRY_NO_INTERACTION=1
 ENV POETRY_VENV_IN_PROJECT=1
 ENV POETRY_CACHE_DIR=/tmp/poetry_cache
 
-# Instalar dependencias del sistema
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    libpq-dev \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
+# Sin dependencias de compilación: psycopg2-binary, cryptography, lxml,
+# pillow y grpcio se instalan desde wheels manylinux precompilados.
+# No reintroducir build-essential/libpq-dev salvo que aparezca una
+# dependencia sin wheel; verificarlo con un `docker build` antes.
 
 # Crear directorio de trabajo
 WORKDIR /app
