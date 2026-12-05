@@ -5,7 +5,7 @@ from typing import Optional
 from fastapi import HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
-from app.models.attachment import Attachment
+from app.models.attachment import Attachment, IndexingStatus
 from app.repositories.attachment_repository import AttachmentRepository
 from app.repositories.phase_repository import PhaseRepository
 from app.repositories.project_repository import ProjectRepository
@@ -352,6 +352,67 @@ class AttachmentService(BaseService[Attachment, AttachmentCreate, AttachmentUpda
 
         rag_service.enqueue_attachment_text_indexing(existing_attachment)
         return existing_attachment
+
+    def replace_attachment_file(
+        self, db: Session, attachment: Attachment, file: UploadFile
+    ) -> Attachment:
+        """
+        Restaurar el archivo físico de un adjunto en su ruta almacenada
+
+        Reutiliza la ruta existente del adjunto para recuperar documentos cuyo
+        archivo se perdió del disco, sin crear un registro nuevo.
+
+        Args:
+            db: Sesión de base de datos
+            attachment: Adjunto existente cuyo archivo se va a reemplazar
+            file: Archivo subido con el contenido de origen
+
+        Returns:
+            Attachment: El adjunto actualizado
+
+        Raises:
+            HTTPException: Si hay errores de validación o de guardado
+        """
+        # Obtener información del archivo y validar tipo/tamaño
+        filename, file_size, _ = FileUtils.get_file_info(file)
+
+        try:
+            file_type = FileUtils.validate_file_type(file)
+        except FileValidationError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+        try:
+            FileUtils.validate_file_size(file_size)
+        except FileValidationError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+        # Asegurar que el directorio base existe y guardar en la ruta almacenada
+        FileUtils.ensure_upload_directory()
+        try:
+            self._save_file(file, str(attachment.file_path))
+        except Exception as e:
+            raise HTTPException(
+                status_code=500, detail=f"Error al guardar el archivo: {str(e)}"
+            )
+
+        attachment.file_name = filename
+        attachment.file_type = file_type
+        attachment.file_size = file_size
+        attachment.indexing_status = IndexingStatus.PENDING.value
+
+        try:
+            db.add(attachment)
+            db.commit()
+            db.refresh(attachment)
+        except Exception:
+            db.rollback()
+            logger.exception("Error al actualizar el registro del adjunto")
+            raise HTTPException(
+                status_code=500,
+                detail="Error al actualizar el registro del adjunto",
+            )
+
+        return attachment
 
     def _validate_parent_entity(
         self, db: Session, parent_type: str, parent_id: int, user_id: int
