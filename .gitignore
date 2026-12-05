@@ -81,3 +81,6 @@ agents/
 agents/*.md
 .github/instructions/*
 .atl/
+
+# CodeGraph (local per-worktree index)
+.codegraph/
