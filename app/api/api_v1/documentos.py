@@ -3,7 +3,16 @@ Endpoints para extracción y gestión de contenido de documentos
 """
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
 from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_current_user, get_db
@@ -354,5 +363,42 @@ async def reindex_document(
         attachment_id=attachment_id,
         user_id=current_user.id,
     )
+    background_tasks.add_task(rag_service.run_reindex, [attachment_id])
+    return {"attachment_id": attachment_id, "status": "queued"}
+
+
+@router.post(
+    "/{attachment_id}/reindex/upload",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def reindex_document_with_upload(
+    attachment_id: int,
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """
+    Restaura el archivo físico de un documento y reencola su indexado RAG.
+
+    Es una vía de recuperación manual para adjuntos cuyo archivo se perdió del
+    disco: el dueño vuelve a subir el documento original, se guarda en la ruta
+    ya registrada y el indexado se agenda igual que en `reindex`.
+
+    Raises:
+        HTTPException 404: Si el documento o su proyecto no existen
+        HTTPException 403: Si el usuario no es propietario del proyecto
+        HTTPException 400: Si el archivo no tiene un tipo o tamaño permitido
+        HTTPException 500: Si falla el guardado o la actualización del registro
+    """
+    from app.services.attachment_service import attachment_service
+
+    attachment = rag_service.authorize_attachment_reindex(
+        db,
+        attachment_id=attachment_id,
+        user_id=current_user.id,
+        mark_pending=False,
+    )
+    attachment_service.replace_attachment_file(db, attachment, file)
     background_tasks.add_task(rag_service.run_reindex, [attachment_id])
     return {"attachment_id": attachment_id, "status": "queued"}

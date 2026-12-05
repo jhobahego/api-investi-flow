@@ -872,13 +872,18 @@ class RAGService:
         return int(result.rowcount or 0)
 
     def authorize_attachment_reindex(
-        self, db: Session, attachment_id: int, user_id: int
+        self,
+        db: Session,
+        attachment_id: int,
+        user_id: int,
+        mark_pending: bool = True,
     ) -> Attachment:
-        """Owner-check one attachment and leave it ``pending`` for reindexing.
+        """Owner-check one attachment, optionally leaving it ``pending``.
 
         There is no admin role, so every check is owner-scoped: a missing
         attachment or unresolved project is 404, a foreign or archived project
-        is 403.
+        is 403. When ``mark_pending`` is false the attachment is returned
+        without mutating it or committing the session.
         """
         attachment = db.get(Attachment, attachment_id)
         if attachment is None:
@@ -901,8 +906,9 @@ class RAGService:
                 detail="No tiene permisos para reindexar este documento",
             )
 
-        attachment.indexing_status = IndexingStatus.PENDING.value
-        db.commit()
+        if mark_pending:
+            attachment.indexing_status = IndexingStatus.PENDING.value
+            db.commit()
         return attachment
 
     def authorize_project_reindex(

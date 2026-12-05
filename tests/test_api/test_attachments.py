@@ -1,4 +1,5 @@
 import io
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -1085,3 +1086,119 @@ class TestAttachmentEndpoints:
 
         assert response.status_code == 403
         run_reindex.assert_not_called()
+
+    def test_reindex_upload_restores_missing_file_and_sets_pending(self):
+        """El dueño re-sube el archivo y recupera un adjunto cuyo archivo faltaba"""
+        headers, _ = self.create_test_user_and_login()
+        project = self.create_test_project(headers)
+        attachment = self.upload_project_document(headers, project["id"], "missing.pdf")
+
+        with TestingSessionLocal() as db:
+            stored = db.get(Attachment, attachment["id"])
+            assert stored is not None
+            file_path = Path(str(stored.file_path))
+
+        try:
+            file_path.unlink(missing_ok=True)
+            assert not file_path.exists()
+
+            restored_content = b"restored pdf content"
+            with patch(self.RUN_REINDEX_TARGET) as run_reindex:
+                response = client.post(
+                    f"/api/v1/documentos/{attachment['id']}/reindex/upload",
+                    headers=headers,
+                    files={
+                        "file": (
+                            "restored.pdf",
+                            io.BytesIO(restored_content),
+                            "application/pdf",
+                        )
+                    },
+                )
+
+            assert response.status_code == 202
+            assert response.json() == {
+                "attachment_id": attachment["id"],
+                "status": "queued",
+            }
+            run_reindex.assert_called_once_with([attachment["id"]])
+            assert file_path.read_bytes() == restored_content
+
+            with TestingSessionLocal() as db:
+                stored = db.get(Attachment, attachment["id"])
+                assert stored is not None
+                assert stored.indexing_status == "pending"
+                assert stored.file_name == "restored.pdf"
+                assert stored.file_size == len(restored_content)
+                assert stored.file_path == str(file_path)
+        finally:
+            file_path.unlink(missing_ok=True)
+
+    def test_reindex_upload_missing_attachment_returns_404(self):
+        """Un id inexistente devuelve 404 y no agenda trabajo"""
+        headers, _ = self.create_test_user_and_login()
+
+        with patch(self.RUN_REINDEX_TARGET) as run_reindex:
+            response = client.post(
+                "/api/v1/documentos/999999/reindex/upload",
+                headers=headers,
+                files={"file": self.create_test_pdf_file("missing.pdf")},
+            )
+
+        assert response.status_code == 404
+        run_reindex.assert_not_called()
+
+    def test_reindex_upload_foreign_owner_returns_403(self):
+        """Un usuario ajeno no puede restaurar el archivo del documento"""
+        headers1, _ = self.create_test_user_and_login("upload_owner@example.com")
+        project = self.create_test_project(headers1)
+        attachment = self.upload_project_document(headers1, project["id"], "owned.pdf")
+
+        with TestingSessionLocal() as db:
+            stored = db.get(Attachment, attachment["id"])
+            assert stored is not None
+            file_path = Path(str(stored.file_path))
+
+        headers2, _ = self.create_test_user_and_login("upload_other@example.com")
+
+        try:
+            file_path.unlink(missing_ok=True)
+            with patch(self.RUN_REINDEX_TARGET) as run_reindex:
+                response = client.post(
+                    f"/api/v1/documentos/{attachment['id']}/reindex/upload",
+                    headers=headers2,
+                    files={"file": self.create_test_pdf_file("intruder.pdf")},
+                )
+
+            assert response.status_code == 403
+            run_reindex.assert_not_called()
+            assert not file_path.exists()
+        finally:
+            file_path.unlink(missing_ok=True)
+
+    def test_reindex_upload_invalid_type_returns_400(self):
+        """Un archivo con tipo no permitido devuelve 400 y no se guarda"""
+        headers, _ = self.create_test_user_and_login()
+        project = self.create_test_project(headers)
+        attachment = self.upload_project_document(headers, project["id"], "valid.pdf")
+
+        with TestingSessionLocal() as db:
+            stored = db.get(Attachment, attachment["id"])
+            assert stored is not None
+            file_path = Path(str(stored.file_path))
+
+        try:
+            file_path.unlink(missing_ok=True)
+            with patch(self.RUN_REINDEX_TARGET) as run_reindex:
+                response = client.post(
+                    f"/api/v1/documentos/{attachment['id']}/reindex/upload",
+                    headers=headers,
+                    files={"file": self.create_test_invalid_file("restore.txt")},
+                )
+
+            assert response.status_code == 400
+            assert "Tipo de archivo no permitido" in response.json()["detail"]
+            run_reindex.assert_not_called()
+            assert not file_path.exists()
+        finally:
+            file_path.unlink(missing_ok=True)
