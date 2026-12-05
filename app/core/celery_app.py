@@ -33,6 +33,7 @@ celery_app.conf.update(
     enable_utc=True,
     task_track_started=True,
     task_acks_late=True,
+    broker_connection_retry_on_startup=True,
     worker_prefetch_multiplier=1,
     task_default_queue=settings.CELERY_QUEUE_NAME,
     **_ssl_conf,
