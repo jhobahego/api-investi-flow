@@ -4,8 +4,7 @@
 
 Promote the full RAG feature set from `develop` to production on Railway: API,
 dependencies, production Neon migrations, a dedicated production Celery worker
-and Redis wiring. Then merge the `develop → main` PR and produce the LinkedIn
-post material for this release.
+and Redis wiring. Then merge the `develop → main` PR.
 
 ## Problem
 
@@ -23,13 +22,22 @@ In scope:
 - Production API configuration (Railway service `api`).
 - New production Celery worker service on Railway, queue `rag_production`.
 - End-to-end production smoke test.
-- New screenshots + LinkedIn post working document.
 
 Out of scope:
 
 - Frontend changes (already published on Netlify).
 - New RAG features or refactors.
-- Backfill of existing documents (queued via `POST /proyectos/{id}/rag/reindex`).
+- Backfill of existing documents. `POST /api/v1/proyectos/{project_id}/rag/reindex`
+  selects 50 attachments by default and accepts up to 200 via `?limit=200`.
+  Each call starts with the lowest attachment IDs across the project, its
+  phases, and their tasks; repeating the call does not advance the batch.
+  For a larger backfill, collect the attachment IDs from the project, phase,
+  and task document endpoints (`GET /api/v1/{proyectos|fases|tareas}/{id}/documentos`)
+  and queue each remaining attachment with
+  `POST /api/v1/documentos/{attachment_id}/reindex` as the project owner.
+  If an original file is missing from disk, use the multipart
+  `POST /api/v1/documentos/{attachment_id}/reindex/upload` with the original
+  document in the `file` form field.
 
 ## Constraints
 
@@ -39,7 +47,7 @@ Out of scope:
 - Remote operations require explicit user authorization for destination,
   operation and credentials. Authorization for Railway production was granted
   by the user for this release.
-- No secrets in the repository, the post, or the screenshots.
+- No secrets in the repository.
 - Conventional Commits in English; no AI attribution.
 
 ## Tasks
@@ -70,11 +78,6 @@ Out of scope:
 - [x] T8 Production E2E: DOCX upload → `pending → indexing → indexed`, search
       returning 3 chunks (`0.6756 / 0.6640 / 0.6309`), chat with 3 sources
       (`0.6913 / 0.6853 / 0.6808`), project cleanup `204`.
-- [x] T9 Render 5 new screenshots from verbatim production output in
-      `docs/assets/screenshots-rag-produccion/` (the six previous captures were
-      all used in the earlier carousel and are not recycled).
-- [x] T10 Write `docs/LINKEDIN-RAG-PRODUCCION.md` at the project root with the
-      ready-to-publish text, verified fact sheet and asset plan.
 - [x] T11 Add `.env.production-worker` to `.gitignore` (see Risks).
 
 ## Acceptance criteria
@@ -84,7 +87,6 @@ Out of scope:
       tasks (`succeeded in 1.9654s: 3`).
 - [x] A production document reaches `indexed` and the chat returns sources.
 - [x] `origin/main` contains `develop` and PR #43 is merged.
-- [x] The post document has verified numbers and a final asset list.
 
 ## Checks
 
@@ -102,7 +104,7 @@ Out of scope:
 
 Release closed. Production runs `23bd3a4` on the `api` and `worker` services,
 Redis `redis:8.2`, Neon at `b7e4c2a91f03`. E2E verified end to end and cleaned
-up. LinkedIn material written.
+up.
 
 ## Risks and notes
 
