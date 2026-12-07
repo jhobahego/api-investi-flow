@@ -29,6 +29,7 @@ from .project import (
     ProjectUpdate,
     ProjectWithPhasesResponse,
 )
+from .reindex import ReindexUploadResponse
 from .task import (
     TaskBase,
     TaskCreate,
@@ -76,6 +77,8 @@ __all__ = [
     "AttachmentUpdate",
     "AttachmentResponse",
     "AttachmentListResponse",
+    # Reindex schemas
+    "ReindexUploadResponse",
     # Document schemas
     "DocumentContentResponse",
     "DocumentPagesResponse",

@@ -1,20 +1,35 @@
 import logging
+import os
+import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from fastapi import HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
-from app.models.attachment import Attachment
+from app.models.attachment import Attachment, FileType, IndexingStatus
 from app.repositories.attachment_repository import AttachmentRepository
 from app.repositories.phase_repository import PhaseRepository
 from app.repositories.project_repository import ProjectRepository
 from app.repositories.task_repository import TaskRepository
 from app.schemas.attachment import AttachmentCreate, AttachmentUpdate
 from app.services.base import BaseService
+from app.services.rag_service import rag_service
 from app.utils.file_utils import FileUtils, FileValidationError
 
 logger = logging.getLogger(__name__)
+
+
+class _AttachmentFileSnapshot(NamedTuple):
+    """Estado previo del adjunto para restaurar tras un fallo."""
+
+    file_name: str
+    file_type: FileType
+    file_size: int
+    indexing_status: str
+    target_path: Path
+    original_bytes: Optional[bytes]
+    original_existed: bool
 
 
 class AttachmentService(BaseService[Attachment, AttachmentCreate, AttachmentUpdate]):
@@ -118,6 +133,7 @@ class AttachmentService(BaseService[Attachment, AttachmentCreate, AttachmentUpda
             )
             db.commit()
             db.refresh(attachment)
+            rag_service.enqueue_attachment_text_indexing(attachment)
             return attachment
 
         except Exception:
@@ -348,7 +364,197 @@ class AttachmentService(BaseService[Attachment, AttachmentCreate, AttachmentUpda
             # No fallamos la petición si no se puede borrar el archivo anterior físico, pero lo logueamos.
             logger.warning(f"No se pudo eliminar el archivo anterior {old_file_path}")
 
+        rag_service.enqueue_attachment_text_indexing(existing_attachment)
         return existing_attachment
+
+    def replace_attachment_file(
+        self, db: Session, attachment: Attachment, file: UploadFile
+    ) -> Attachment:
+        """
+        Restaurar el archivo físico de un adjunto en su ruta almacenada
+
+        Reutiliza la ruta existente del adjunto para recuperar documentos cuyo
+        archivo se perdió del disco, sin crear un registro nuevo.
+
+        Args:
+            db: Sesión de base de datos
+            attachment: Adjunto existente cuyo archivo se va a reemplazar
+            file: Archivo subido con el contenido de origen
+
+        Returns:
+            Attachment: El adjunto actualizado
+
+        Raises:
+            HTTPException: Si hay errores de validación o de guardado
+        """
+        # Validar todo antes de escribir bytes o cambiar metadatos
+        filename, file_size, target_path = self._validate_replacement_upload(
+            attachment, file
+        )
+
+        # Asegurar que el directorio base existe
+        FileUtils.ensure_upload_directory()
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Respaldar el archivo previo para poder restaurarlo si algo falla
+        original_bytes = self._read_original_file(target_path)
+        original_existed = original_bytes is not None
+
+        # Stagear los bytes subidos por separado; nunca escribir directo en el destino
+        staged_fd, staged_name = tempfile.mkstemp(
+            dir=str(target_path.parent),
+            prefix=f".{target_path.name}.",
+            suffix=".staging",
+        )
+        os.close(staged_fd)
+        staged_path = Path(staged_name)
+
+        snapshot = _AttachmentFileSnapshot(
+            file_name=attachment.file_name,
+            file_type=attachment.file_type,
+            file_size=attachment.file_size,
+            indexing_status=attachment.indexing_status,
+            target_path=target_path,
+            original_bytes=original_bytes,
+            original_existed=original_existed,
+        )
+
+        committed = False
+        try:
+            # Escribir los bytes en el temporal staged (fallo de escritura -> restaurar)
+            self._save_file(file, str(staged_path))
+
+            attachment.file_name = filename
+            attachment.file_size = file_size
+            attachment.indexing_status = IndexingStatus.PENDING.value
+
+            # Actualizar metadatos (fallo de commit -> restaurar archivo y metadata)
+            db.add(attachment)
+            db.commit()
+            committed = True
+
+            # Dejar el reemplazo en su lugar solo después de que la actualización
+            # se aplicó con éxito; la ruta almacenada no cambia
+            os.replace(staged_path, target_path)
+
+            db.refresh(attachment)
+            return attachment
+        except Exception as e:
+            logger.exception("Error al reemplazar el archivo del adjunto")
+            self._restore_after_replacement_failure(
+                db, attachment, snapshot, committed=committed
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Error al actualizar el registro del adjunto",
+            ) from e
+        finally:
+            staged_path.unlink(missing_ok=True)
+
+    def _validate_replacement_upload(
+        self, attachment: Attachment, file: UploadFile
+    ) -> tuple[str, int, Path]:
+        """Validar la subida antes de escribir bytes o cambiar metadatos."""
+        filename, file_size, _ = FileUtils.get_file_info(file)
+
+        # Rechazar subidas vacías antes de escribir bytes o cambiar metadatos
+        if file_size == 0:
+            raise HTTPException(
+                status_code=400, detail="El archivo no puede estar vacío"
+            )
+
+        try:
+            FileUtils.validate_file_size(file_size)
+        except FileValidationError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+        # Rechazar nombres con formato heredado .doc antes de guardar
+        uploaded_suffix = Path(filename).suffix.lower()
+        if uploaded_suffix == ".doc":
+            raise HTTPException(
+                status_code=400,
+                detail="El formato .doc no está permitido. Use PDF o DOCX",
+            )
+
+        try:
+            FileUtils.validate_file_type(file)
+        except FileValidationError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+        # El formato subido debe coincidir con el sufijo de la ruta almacenada
+        target_path = Path(str(attachment.file_path))
+        stored_suffix = target_path.suffix.lower()
+        if stored_suffix not in (".pdf", ".docx") or uploaded_suffix != stored_suffix:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "El formato del archivo no coincide con la ruta almacenada: "
+                    f"se requiere restaurar {stored_suffix or 'sin extensión'}"
+                ),
+            )
+
+        return filename, file_size, target_path
+
+    @staticmethod
+    def _read_original_file(target_path: Path) -> Optional[bytes]:
+        """Leer el contenido previo para restaurarlo; None si no existía."""
+        if not target_path.exists():
+            return None
+        try:
+            return target_path.read_bytes()
+        except OSError as e:
+            raise HTTPException(
+                status_code=500,
+                detail="No se pudo respaldar el archivo actual",
+            ) from e
+
+    def _restore_after_replacement_failure(
+        self,
+        db: Session,
+        attachment: Attachment,
+        snapshot: "_AttachmentFileSnapshot",
+        *,
+        committed: bool,
+    ) -> None:
+        """Restaurar el archivo previo y la metadata tras un fallo de escritura o commit."""
+        self._restore_file(
+            snapshot.target_path, snapshot.original_existed, snapshot.original_bytes
+        )
+        attachment.file_name = snapshot.file_name
+        attachment.file_type = snapshot.file_type
+        attachment.file_size = snapshot.file_size
+        attachment.indexing_status = snapshot.indexing_status
+        try:
+            db.rollback()
+        except Exception:
+            logger.exception("Error al revertir la transacción")
+        if not committed:
+            return
+        # Deshacer el cambio de metadatos ya confirmado y restaurar el estado previo
+        try:
+            db.add(attachment)
+            db.commit()
+        except Exception:
+            logger.exception("Error al restaurar el registro del adjunto")
+            try:
+                db.rollback()
+            except Exception:
+                logger.exception("Error al revertir la restauración")
+
+    @staticmethod
+    def _restore_file(
+        target_path: Path, original_existed: bool, original_bytes: Optional[bytes]
+    ) -> None:
+        """Restaurar el archivo previo tras un fallo de escritura o commit."""
+        try:
+            if original_existed:
+                target_path.write_bytes(
+                    original_bytes if original_bytes is not None else b""
+                )
+            else:
+                target_path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("No se pudo restaurar el archivo previo %s", target_path)
 
     def _validate_parent_entity(
         self, db: Session, parent_type: str, parent_id: int, user_id: int

@@ -3,7 +3,17 @@ Endpoints para extracción y gestión de contenido de documentos
 """
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_current_user, get_db
@@ -15,8 +25,10 @@ from app.schemas.document import (
     DocumentPreviewResponse,
     DocumentUpdateContent,
 )
+from app.schemas.reindex import ReindexUploadResponse
 from app.services.document_extraction_service import document_extraction_service
 from app.services.document_generation_service import document_generation_service
+from app.services.rag_service import rag_service
 
 router = APIRouter(prefix="/documentos", tags=["documentos"])
 
@@ -297,4 +309,103 @@ async def update_document_content(
         attachment.file_size = os.path.getsize(file_path)
 
     db.commit()
+
+    rag_service.enqueue_attachment_text_indexing(attachment)
+
     return {"message": "Documento actualizado exitosamente"}
+
+
+@router.get("/{attachment_id}/search")
+async def search_document_content(
+    attachment_id: int,
+    q: str,
+    top_k: int = Query(default=5, ge=1, le=20),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """
+    Búsqueda semántica sobre los fragmentos indexados de un documento.
+
+    La validación de pertenencia al proyecto se realiza dentro del servicio RAG,
+    por lo que un usuario sin acceso recibe 403 y un documento inexistente 404.
+    """
+    results = rag_service.retrieve_for_attachment(
+        db,
+        attachment_id=attachment_id,
+        user_id=current_user.id,  # type: ignore
+        query=q,
+        top_k=top_k,
+    )
+    return {"attachment_id": attachment_id, "query": q, "results": results}
+
+
+@router.post(
+    "/{attachment_id}/reindex",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def reindex_document(
+    attachment_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """
+    Reencola el indexado RAG de un documento.
+
+    La autorización y el cambio a `pending` ocurren dentro de la petición; la
+    extracción y el encolado corren en un background task con su propia sesión,
+    por lo que la respuesta no espera a la lectura del archivo.
+
+    Raises:
+        HTTPException 404: Si el documento o su proyecto no existen
+        HTTPException 403: Si el usuario no es propietario del proyecto
+    """
+    rag_service.authorize_attachment_reindex(
+        db,
+        attachment_id=attachment_id,
+        user_id=current_user.id,
+    )
+    background_tasks.add_task(rag_service.run_reindex, [attachment_id])
+    return {"attachment_id": attachment_id, "status": "queued"}
+
+
+@router.post(
+    "/{attachment_id}/reindex/upload",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=ReindexUploadResponse,
+)
+async def reindex_document_with_upload(
+    attachment_id: int,
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ReindexUploadResponse:
+    """
+    Restaura el archivo físico de un documento y reencola su indexado RAG.
+
+    Es una vía de recuperación manual para adjuntos cuyo archivo se perdió del
+    disco: el dueño vuelve a subir el documento original, se guarda en la ruta
+    ya registrada y el indexado se agenda igual que en `reindex`.
+
+    Raises:
+        HTTPException 404: Si el documento o su proyecto no existen
+        HTTPException 403: Si el usuario no es propietario del proyecto
+        HTTPException 400: Si el archivo no tiene un tipo o tamaño permitido
+        HTTPException 500: Si falla el guardado o la actualización del registro
+    """
+    from app.services.attachment_service import attachment_service
+
+    # Trabajo síncrono fuera del event loop; la sesión DB se usa un hilo a la vez
+    attachment = await run_in_threadpool(
+        rag_service.authorize_attachment_reindex,
+        db,
+        attachment_id=attachment_id,
+        user_id=current_user.id,
+        mark_pending=False,
+    )
+    await run_in_threadpool(
+        attachment_service.replace_attachment_file, db, attachment, file
+    )
+    background_tasks.add_task(rag_service.run_reindex, [attachment_id])
+    return ReindexUploadResponse(attachment_id=attachment_id, status="queued")

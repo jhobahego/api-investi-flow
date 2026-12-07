@@ -10,9 +10,11 @@ logger = logging.getLogger(__name__)
 
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     File,
     HTTPException,
+    Query,
     Request,
     Response,
     UploadFile,
@@ -35,6 +37,7 @@ from app.schemas.project import (
 )
 from app.services.attachment_service import attachment_service
 from app.services.project_service import project_service
+from app.services.rag_service import rag_service
 
 router = APIRouter()
 
@@ -308,6 +311,36 @@ async def get_project_document(
 
     except Exception:
         raise
+
+
+@router.post(
+    "/{project_id}/rag/reindex",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def reindex_project_rag(
+    *,
+    db: Session = Depends(get_db),
+    project_id: int,
+    background_tasks: BackgroundTasks,
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, int]:
+    """Reencola el indexado RAG de todos los adjuntos del proyecto.
+
+    Cubre adjuntos colgados del proyecto, de sus fases y de sus tareas. La
+    autorización y el paso a `pending` ocurren en la petición; la extracción
+    corre en un background task con su propia sesión. Retorna 404 si el
+    proyecto no existe o está archivado, 403 si el usuario no es el dueño.
+    """
+    ids = rag_service.authorize_project_reindex(
+        db,
+        project_id=project_id,
+        user_id=current_user.id,
+        limit=limit,
+    )
+    if ids:
+        background_tasks.add_task(rag_service.run_reindex, ids)
+    return {"project_id": project_id, "scheduled": len(ids)}
 
 
 @router.get("/{project_id}/phases", response_model=ProjectWithPhasesResponse)

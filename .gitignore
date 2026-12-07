@@ -34,6 +34,7 @@ ENV/
 .env.development
 .env.test
 .env.production
+.env.staging-worker
 
 # Database
 *.db
@@ -80,3 +81,6 @@ agents/
 agents/*.md
 .github/instructions/*
 .atl/
+
+# CodeGraph (local per-worktree index)
+.codegraph/
