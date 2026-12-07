@@ -35,9 +35,22 @@ Out of scope:
   and task document endpoints (`GET /api/v1/{proyectos|fases|tareas}/{id}/documentos`)
   and queue each remaining attachment with
   `POST /api/v1/documentos/{attachment_id}/reindex` as the project owner.
-  If an original file is missing from disk, use the multipart
-  `POST /api/v1/documentos/{attachment_id}/reindex/upload` with the original
-  document in the `file` form field.
+  If the extracted text exceeds `MAX_TASK_TEXT_CHARS` (1,000,000 characters),
+  the API falls back to the file-based `rag.index_attachment` task. The
+  production worker cannot read the API's disk, so reindexing can fail even
+  after the request is accepted.
+
+  If the original file is missing from disk:
+
+  - For PDF and DOCX attachments, use the multipart
+    `POST /api/v1/documentos/{attachment_id}/reindex/upload` with the original
+    document in the `file` form field.
+  - For legacy `.doc` attachments, the upload route rejects the legacy format.
+    If the attachment is recorded as DOCX and you have its HTML pages, send
+    them as a JSON `pages` array of strings to
+    `PUT /api/v1/documentos/{attachment_id}/content`. This regenerates DOCX
+    content at the stored path without restoring the original bytes or
+    changing the `.doc` filename. RAG indexing still skips that attachment.
 
 ## Constraints
 
